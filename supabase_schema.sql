@@ -61,9 +61,11 @@ create table if not exists public.tree_ornaments (
   note text not null default '',
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  unique (room_code, participant_id),
   unique (room_code, slot_id)
 );
+
+-- Si ya habías creado la tabla antes con el límite de 1 adorno por persona, elimina esa restricción única:
+alter table public.tree_ornaments drop constraint if exists tree_ornaments_room_code_participant_id_key;
 
 -- Activar RLS sin políticas públicas: bloquea cualquier consulta anon/authenticated directa desde el navegador
 alter table public.rooms enable row level security;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_ORNAMENTS_PER_PARTICIPANT,
   TREE_ORNAMENT_SLOTS,
   computeSecretSantaDraw,
   deriveParticipantColor,
@@ -104,8 +105,9 @@ test('computeSecretSantaDraw respects bidirectional exclusions and detects impos
   assert.equal(impossible, null);
 });
 
-test('TREE_ORNAMENT_SLOTS have minimum 3D spacing so ornaments never overlap', () => {
-  assert.ok(TREE_ORNAMENT_SLOTS.length >= 20);
+test('TREE_ORNAMENT_SLOTS support 6 ornaments per person with minimum 3D spacing', () => {
+  assert.equal(MAX_ORNAMENTS_PER_PARTICIPANT, 6);
+  assert.ok(TREE_ORNAMENT_SLOTS.length >= 36);
   for (let i = 0; i < TREE_ORNAMENT_SLOTS.length; i++) {
     for (let j = i + 1; j < TREE_ORNAMENT_SLOTS.length; j++) {
       const a = TREE_ORNAMENT_SLOTS[i].position;

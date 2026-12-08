@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ChristmasStageHandle } from './scene/ChristmasStage';
-import { TREE_ORNAMENT_SLOTS, extractRoomCode } from './shared/logic';
+import { MAX_ORNAMENTS_PER_PARTICIPANT, TREE_ORNAMENT_SLOTS, extractRoomCode } from './shared/logic';
 import type {
   ExclusionPair,
   MePayload,
@@ -354,9 +354,9 @@ export default function App() {
     }
   };
 
-  const myOrnament = useMemo(() => {
-    if (!room || !me) return null;
-    return (room.ornaments || []).find((o) => o.participantId === me.participant.id) || null;
+  const myOrnaments = useMemo(() => {
+    if (!room || !me) return [];
+    return (room.ornaments || []).filter((o) => o.participantId === me.participant.id);
   }, [room, me]);
 
   const availableSlots = useMemo(() => {
@@ -372,7 +372,13 @@ export default function App() {
     christmasAudio.unlockAndStart();
     setSelectedOrnament(null);
     setPendingDraft(null);
-    setEditingOrnament(targetOrnament !== undefined ? targetOrnament : myOrnament);
+    if (targetOrnament !== undefined) {
+      setEditingOrnament(targetOrnament);
+    } else if (myOrnaments.length >= MAX_ORNAMENTS_PER_PARTICIPANT) {
+      setEditingOrnament(myOrnaments[0] || null);
+    } else {
+      setEditingOrnament(null);
+    }
     setDecoratePanelOpen(true);
   };
 
@@ -546,11 +552,15 @@ export default function App() {
           {room && me && (
             <button
               type="button"
-              onClick={() => openDecoratePanel(myOrnament)}
+              onClick={() => openDecoratePanel()}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4A94F]/45 bg-[#091124]/88 px-2.5 py-2 text-xs font-medium text-[#F6D98A] shadow-lg transition-colors hover:border-[#D4A94F] hover:bg-[#D4A94F]/15 whitespace-nowrap"
             >
               <TreePine className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{myOrnament ? 'Mi adorno' : 'Decorar árbol'}</span>
+              <span>
+                {myOrnaments.length > 0
+                  ? `Decorar (${myOrnaments.length}/${MAX_ORNAMENTS_PER_PARTICIPANT})`
+                  : 'Decorar árbol'}
+              </span>
             </button>
           )}
 
@@ -862,10 +872,15 @@ export default function App() {
       {/* Panel compacto Decorar árbol */}
       {decoratePanelOpen && me && (
         <DecorateTreePanel
+          key={editingOrnament?.id || 'new'}
           existingOrnament={editingOrnament}
+          myOrnaments={myOrnaments}
+          maxOrnaments={MAX_ORNAMENTS_PER_PARTICIPANT}
           defaultFromName={me.participant.name}
           reduceMotion={reduceMotion}
           isSaving={savingOrnament}
+          onSelectExistingOrnament={(orn) => setEditingOrnament(orn)}
+          onStartNewOrnament={() => setEditingOrnament(null)}
           onStartPlacement={handleStartPlacement}
           onQuickSaveExisting={
             editingOrnament

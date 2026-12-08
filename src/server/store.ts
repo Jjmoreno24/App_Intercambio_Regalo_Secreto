@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
+  MAX_ORNAMENTS_PER_PARTICIPANT,
   computeSecretSantaDraw,
   deriveParticipantColor,
   normalizeParticipantName,
@@ -578,6 +579,11 @@ class SupabaseAdapter implements PersistenceAdapter {
       if (insOrnErr) {
         if (this.isMissingOrnamentsTable(insOrnErr)) {
           this.writeFallbackOrnaments(room.code, room.ornaments || []);
+        } else if (insOrnErr.code === '23505' && (insOrnErr.message || '').includes('participant_id')) {
+          throw new AppError(
+            409,
+            'Tu base de datos Supabase aún tiene el límite anterior de 1 adorno por persona. Ejecuta el SQL actualizado de supabase_schema.sql para permitir hasta 6 adornos.'
+          );
         } else {
           throw mapSupabaseError(insOrnErr, 'No se pudieron guardar los adornos del árbol.');
         }
@@ -1042,7 +1048,13 @@ export class RoomStore {
           throw new AppError(403, 'Solo quien colgó el adorno o el organizador puede editarlo.');
         }
       } else {
-        targetIndex = ornaments.findIndex((o) => o.participantId === actor.id);
+        const actorOrnamentsCount = ornaments.filter((o) => o.participantId === actor.id).length;
+        if (actorOrnamentsCount >= MAX_ORNAMENTS_PER_PARTICIPANT) {
+          throw new AppError(
+            409,
+            `Ya alcanzaste el máximo de ${MAX_ORNAMENTS_PER_PARTICIPANT} adornos por persona. Edita o retira uno existente si deseas cambiarlo.`
+          );
+        }
       }
 
       const existingId = targetIndex >= 0 ? ornaments[targetIndex].id : null;

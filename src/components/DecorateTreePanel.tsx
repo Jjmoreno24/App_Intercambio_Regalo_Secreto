@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, MapPin, Trash2, X } from 'lucide-react';
+import { Check, MapPin, Plus, Trash2, X } from 'lucide-react';
 import {
   ORNAMENT_PALETTE,
   type OrnamentColorHex,
@@ -24,20 +24,34 @@ export interface OrnamentDraft {
 
 interface DecorateTreePanelProps {
   existingOrnament: TreeOrnament | null;
+  myOrnaments: TreeOrnament[];
+  maxOrnaments: number;
   defaultFromName: string;
   reduceMotion: boolean;
   isSaving: boolean;
+  onSelectExistingOrnament: (ornament: TreeOrnament) => void;
+  onStartNewOrnament: () => void;
   onStartPlacement: (draft: OrnamentDraft) => void;
   onQuickSaveExisting?: (draft: OrnamentDraft & { slotId: string }) => void;
   onDelete?: (ornamentId: string) => void;
   onClose: () => void;
 }
 
+const ORNAMENT_SHORT_LABELS: Record<OrnamentType, string> = {
+  bauble: 'Bola',
+  snow_globe: 'Nieve',
+  shape: 'Forma',
+};
+
 export default function DecorateTreePanel({
   existingOrnament,
+  myOrnaments,
+  maxOrnaments,
   defaultFromName,
   reduceMotion,
   isSaving,
+  onSelectExistingOrnament,
+  onStartNewOrnament,
   onStartPlacement,
   onQuickSaveExisting,
   onDelete,
@@ -50,6 +64,8 @@ export default function DecorateTreePanel({
   const [shape, setShape] = useState<OrnamentShape>(existingOrnament?.shape || 'star');
   const [fromName, setFromName] = useState<string>(existingOrnament ? existingOrnament.fromName : defaultFromName);
   const [note, setNote] = useState<string>(existingOrnament?.note || '');
+
+  const reachedMaxForNew = !existingOrnament && myOrnaments.length >= maxOrnaments;
 
   const buildDraft = (): OrnamentDraft => ({
     ornamentId: existingOrnament?.id,
@@ -77,7 +93,9 @@ export default function DecorateTreePanel({
               {existingOrnament ? 'Editar adorno' : 'Decorar árbol'}
             </h2>
             <p className="text-xs text-[#F8F5EE]/70">
-              Diseña tu adorno navideño y cuélgalo entre las ramas.
+              {existingOrnament
+                ? `Editando uno de tus adornos (${myOrnaments.length}/${maxOrnaments}).`
+                : `Diseña hasta ${maxOrnaments} adornos navideños (${myOrnaments.length}/${maxOrnaments} colgados).`}
             </p>
           </div>
           <button
@@ -91,6 +109,50 @@ export default function DecorateTreePanel({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {/* Selector rápido de tus adornos ya colgados */}
+          {myOrnaments.length > 0 && (
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-[#F8F5EE]/80">
+                Tus adornos ({myOrnaments.length}/{maxOrnaments})
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {myOrnaments.map((orn, idx) => {
+                  const active = existingOrnament?.id === orn.id;
+                  return (
+                    <button
+                      key={orn.id}
+                      type="button"
+                      onClick={() => onSelectExistingOrnament(orn)}
+                      aria-label={`Editar adorno ${idx + 1}: ${ORNAMENT_SHORT_LABELS[orn.type]}`}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        active
+                          ? 'border-[#D4A94F] bg-[#D4A94F]/25 text-[#F6D98A]'
+                          : 'border-[#F8F5EE]/15 bg-[#060B18]/55 text-[#F8F5EE]/80 hover:border-[#D4A94F]/50'
+                      }`}
+                    >
+                      <span
+                        className="h-2.5 w-2.5 rounded-full border border-[#F8F5EE]/60"
+                        style={{ backgroundColor: orn.color }}
+                        aria-hidden="true"
+                      />
+                      <span>#{idx + 1} {ORNAMENT_SHORT_LABELS[orn.type]}</span>
+                    </button>
+                  );
+                })}
+                {existingOrnament && myOrnaments.length < maxOrnaments && (
+                  <button
+                    type="button"
+                    onClick={onStartNewOrnament}
+                    className="inline-flex items-center gap-1 rounded-xl border border-dashed border-[#D4A94F]/55 px-2.5 py-1 text-xs font-medium text-[#F6D98A] hover:bg-[#D4A94F]/15"
+                  >
+                    <Plus className="h-3 w-3" aria-hidden="true" />
+                    <span>Nuevo</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Vista previa 3D giratoria */}
           <OrnamentPreview3D
             type={type}
@@ -273,15 +335,21 @@ export default function DecorateTreePanel({
         </div>
 
         <div className="flex flex-col gap-2 border-t border-[#D4A94F]/20 bg-[#060B18]/65 px-5 py-3.5">
-          <button
-            type="button"
-            disabled={isSaving}
-            onClick={() => onStartPlacement(buildDraft())}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#D4A94F] px-4 py-2.5 text-sm font-semibold text-[#091124] shadow-lg transition-colors hover:bg-[#F6D98A] disabled:opacity-50"
-          >
-            <MapPin className="h-4 w-4" aria-hidden="true" />
-            <span>Elegir dónde colgarlo</span>
-          </button>
+          {reachedMaxForNew ? (
+            <p className="rounded-xl border border-[#D4A94F]/30 bg-[#060B18]/75 px-3 py-2 text-center text-xs text-[#F6D98A]">
+              Ya colgaste {maxOrnaments} de {maxOrnaments} adornos. Selecciona uno arriba para editarlo o retirarlo.
+            </p>
+          ) : (
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => onStartPlacement(buildDraft())}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#D4A94F] px-4 py-2.5 text-sm font-semibold text-[#091124] shadow-lg transition-colors hover:bg-[#F6D98A] disabled:opacity-50"
+            >
+              <MapPin className="h-4 w-4" aria-hidden="true" />
+              <span>{existingOrnament ? 'Mover a otra rama' : 'Elegir dónde colgarlo'}</span>
+            </button>
+          )}
 
           {existingOrnament && (
             <div className="flex items-center justify-between gap-2">

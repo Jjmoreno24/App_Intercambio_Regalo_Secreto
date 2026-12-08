@@ -387,6 +387,8 @@ function shuffleCopy<T>(items: T[], rng: () => number): T[] {
   return arr;
 }
 
+export const MAX_ORNAMENTS_PER_PARTICIPANT = 6;
+
 const VALID_ORNAMENT_TYPES: readonly OrnamentType[] = ['bauble', 'snow_globe', 'shape'];
 const VALID_ORNAMENT_FINISHES: readonly OrnamentFinish[] = ['shiny', 'matte', 'glitter'];
 const VALID_ORNAMENT_SHAPES: readonly OrnamentShape[] = ['star', 'candy_cane', 'heart'];
@@ -395,11 +397,11 @@ const VALID_ORNAMENT_COLORS = new Set<string>(ORNAMENT_PALETTE.map((c) => c.hex)
 function buildOrnamentSlots(): OrnamentSlot[] {
   const slots: OrnamentSlot[] = [];
   const rings = [
-    { y: 1.15, r: 1.6, count: 7, labelPrefix: 'Rama baja' },
-    { y: 1.94, r: 1.37, count: 6, labelPrefix: 'Rama media-baja' },
-    { y: 2.74, r: 1.11, count: 6, labelPrefix: 'Rama central' },
-    { y: 3.52, r: 0.85, count: 5, labelPrefix: 'Rama alta' },
-    { y: 4.26, r: 0.6, count: 3, labelPrefix: 'Copa' },
+    { y: 1.15, r: 1.6, count: 10, labelPrefix: 'Rama baja' },
+    { y: 1.94, r: 1.37, count: 9, labelPrefix: 'Rama media-baja' },
+    { y: 2.74, r: 1.11, count: 8, labelPrefix: 'Rama central' },
+    { y: 3.52, r: 0.85, count: 6, labelPrefix: 'Rama alta' },
+    { y: 4.26, r: 0.6, count: 4, labelPrefix: 'Copa' },
   ];
 
   const dirLabels = ['frontal', 'derecha', 'fondo-der', 'trasera', 'fondo-izq', 'izquierda'];
