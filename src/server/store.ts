@@ -6,6 +6,7 @@ import {
   MAX_ORNAMENTS_PER_PARTICIPANT,
   computeSecretSantaDraw,
   deriveParticipantColor,
+  hasRoomClosureDateArrived,
   normalizeParticipantName,
   suggestNameAlternatives,
   validateOrnamentInput,
@@ -52,6 +53,7 @@ export interface StoredRoom {
   status: RoomStatus;
   version: number;
   drawnAt: string | null;
+  closedAt: string | null;
   createdAt: string;
   participants: StoredParticipant[];
   exclusions: ExclusionPair[];
@@ -120,6 +122,7 @@ export function toPublicRoom(room: StoredRoom): PublicRoom {
     status: room.status,
     version: room.version,
     drawnAt: room.drawnAt,
+    closedAt: room.closedAt || null,
     participants: room.participants.map(toPublicParticipant),
     ornaments: room.ornaments || [],
   };
@@ -129,6 +132,7 @@ interface PersistenceAdapter {
   getRoom(code: string): Promise<StoredRoom | null>;
   createRoom(room: StoredRoom): Promise<void>;
   saveRoomWithOptimisticLock(room: StoredRoom, expectedVersion: number): Promise<StoredRoom>;
+  deleteRoom(code: string): Promise<void>;
 }
 
 class LocalJsonAdapter implements PersistenceAdapter {
@@ -148,6 +152,7 @@ class LocalJsonAdapter implements PersistenceAdapter {
         for (const [code, room] of Object.entries(parsed)) {
           this.rooms.set(code, {
             ...room,
+            closedAt: room.closedAt || null,
             ornaments: Array.isArray(room.ornaments) ? room.ornaments : [],
           });
         }
@@ -200,6 +205,15 @@ class LocalJsonAdapter implements PersistenceAdapter {
     this.rooms.set(room.code, updated);
     this.flushToDisk();
     return structuredClone(updated);
+  }
+
+  async deleteRoom(code: string): Promise<void> {
+    const upper = code.toUpperCase();
+    if (!this.rooms.has(upper)) {
+      throw new AppError(404, 'No encontramos esa sala.');
+    }
+    this.rooms.delete(upper);
+    this.flushToDisk();
   }
 }
 
@@ -396,6 +410,7 @@ class SupabaseAdapter implements PersistenceAdapter {
       status: roomRow.status as RoomStatus,
       version: Number(roomRow.version || 1),
       drawnAt: roomRow.drawn_at || null,
+      closedAt: roomRow.closed_at || null,
       createdAt: roomRow.created_at,
       participants: (partRows || []).map((p) => ({
         id: p.id,
@@ -475,16 +490,38 @@ class SupabaseAdapter implements PersistenceAdapter {
 
   async saveRoomWithOptimisticLock(room: StoredRoom, expectedVersion: number): Promise<StoredRoom> {
     const nextVersion = expectedVersion + 1;
-    const { data: updatedRows, error: lockErr } = await this.client
+    const updatePayload: Record<string, unknown> = {
+      status: room.status,
+      version: nextVersion,
+      drawn_at: room.drawnAt,
+    };
+    if (room.closedAt) {
+      updatePayload.closed_at = room.closedAt;
+    }
+
+    let { data: updatedRows, error: lockErr } = await this.client
       .from('rooms')
-      .update({
-        status: room.status,
-        version: nextVersion,
-        drawn_at: room.drawnAt,
-      })
+      .update(updatePayload)
       .eq('code', room.code)
       .eq('version', expectedVersion)
       .select('code');
+
+    // Respaldo compatible si la base de datos Supabase aún no ejecutó el ALTER TABLE para 'closed' / 'closed_at'
+    if (lockErr && (lockErr.code === '23514' || lockErr.code === '42703' || lockErr.code === 'PGRST204')) {
+      const compatStatus: RoomStatus = room.drawnAt ? 'drawn' : 'waiting';
+      const retry = await this.client
+        .from('rooms')
+        .update({
+          status: room.status === 'closed' ? compatStatus : room.status,
+          version: nextVersion,
+          drawn_at: room.drawnAt,
+        })
+        .eq('code', room.code)
+        .eq('version', expectedVersion)
+        .select('code');
+      updatedRows = retry.data;
+      lockErr = retry.error;
+    }
 
     if (lockErr) {
       throw mapSupabaseError(lockErr, 'Error al actualizar la sala.');
@@ -595,6 +632,34 @@ class SupabaseAdapter implements PersistenceAdapter {
       version: nextVersion,
     };
   }
+
+  async deleteRoom(code: string): Promise<void> {
+    const upper = code.toUpperCase();
+    const { data, error } = await this.client
+      .from('rooms')
+      .delete()
+      .eq('code', upper)
+      .select('code');
+
+    if (error) {
+      throw mapSupabaseError(error, 'No se pudo eliminar la sala de la base de datos.');
+    }
+    if (!data || data.length === 0) {
+      throw new AppError(404, 'No encontramos esa sala.');
+    }
+
+    try {
+      if (fs.existsSync(this.ornamentFallbackPath)) {
+        const current = JSON.parse(fs.readFileSync(this.ornamentFallbackPath, 'utf-8')) as Record<string, TreeOrnament[]>;
+        if (upper in current) {
+          delete current[upper];
+          fs.writeFileSync(this.ornamentFallbackPath, JSON.stringify(current, null, 2), 'utf-8');
+        }
+      }
+    } catch {
+      // Ignorar limpieza de respaldo local
+    }
+  }
 }
 
 export class RoomStore {
@@ -668,12 +733,29 @@ export class RoomStore {
     return matched;
   }
 
+  private async ensureClosedIfDue(room: StoredRoom): Promise<StoredRoom> {
+    if (room.status === 'closed' || !hasRoomClosureDateArrived(room.eventDate)) {
+      return room;
+    }
+    const closedRoom: StoredRoom = {
+      ...room,
+      status: 'closed',
+      closedAt: room.closedAt || new Date().toISOString(),
+    };
+    try {
+      return await this.adapter.saveRoomWithOptimisticLock(closedRoom, room.version);
+    } catch {
+      return closedRoom;
+    }
+  }
+
   async getPublicRoom(code: string): Promise<PublicRoom> {
     const room = await this.adapter.getRoom(code);
     if (!room) {
       throw new AppError(404, 'No encontramos ninguna sala con ese código.');
     }
-    return toPublicRoom(room);
+    const resolved = await this.ensureClosedIfDue(room);
+    return toPublicRoom(resolved);
   }
 
   async createRoom(input: {
@@ -719,6 +801,7 @@ export class RoomStore {
       status: 'waiting',
       version: 1,
       drawnAt: null,
+      closedAt: null,
       createdAt: now,
       participants: [
         {
@@ -762,6 +845,9 @@ export class RoomStore {
     let createdParticipant!: StoredParticipant;
 
     const updated = await this.mutateRoom(code, (room) => {
+      if (room.status === 'closed' || hasRoomClosureDateArrived(room.eventDate)) {
+        throw new AppError(403, 'Esta sala ya cerró y quedó guardada como recuerdo navideño.');
+      }
       if (room.status === 'drawn') {
         throw new AppError(403, 'El sorteo ya se realizó y la sala está cerrada para nuevos participantes.');
       }
@@ -806,14 +892,15 @@ export class RoomStore {
   }
 
   async getMe(code: string, bearerToken?: string | null): Promise<{ room: PublicRoom; me: MePayload }> {
-    const room = await this.adapter.getRoom(code);
-    if (!room) {
+    const rawRoom = await this.adapter.getRoom(code);
+    if (!rawRoom) {
       throw new AppError(404, 'No encontramos ninguna sala con ese código.');
     }
+    const room = await this.ensureClosedIfDue(rawRoom);
     const actor = this.authenticate(room, bearerToken);
 
     let assignment: AssignmentReveal | null = null;
-    if (room.status === 'drawn' && actor.isParticipating) {
+    if ((room.status === 'drawn' || room.status === 'closed') && actor.isParticipating) {
       const recipientId = room.assignments[actor.id];
       const recipient = room.participants.find((p) => p.id === recipientId);
       if (recipient) {
@@ -836,7 +923,7 @@ export class RoomStore {
         surpriseNote: actor.surpriseNote,
       },
       ...(actor.isAdmin ? { exclusions: room.exclusions } : {}),
-      ...(room.status === 'drawn' ? { assignment } : {}),
+      ...(room.status === 'drawn' || room.status === 'closed' ? { assignment } : {}),
     };
 
     return {
@@ -861,6 +948,9 @@ export class RoomStore {
 
     const updated = await this.mutateRoom(code, (room) => {
       const actor = this.authenticate(room, bearerToken);
+      if (room.status === 'closed' || hasRoomClosureDateArrived(room.eventDate)) {
+        throw new AppError(403, 'Esta sala ya cerró; las cartas ya no se pueden modificar.');
+      }
       if (room.status === 'drawn') {
         throw new AppError(403, 'El sorteo ya se realizó; las cartas ya no se pueden modificar.');
       }
@@ -895,6 +985,9 @@ export class RoomStore {
       const actor = this.authenticate(room, bearerToken);
       if (!actor.isAdmin) {
         throw new AppError(403, 'Solo el administrador puede configurar exclusiones.');
+      }
+      if (room.status === 'closed' || hasRoomClosureDateArrived(room.eventDate)) {
+        throw new AppError(403, 'Esta sala ya cerró.');
       }
       if (room.status === 'drawn') {
         throw new AppError(403, 'El sorteo ya fue realizado.');
@@ -942,6 +1035,9 @@ export class RoomStore {
       if (!actor.isAdmin) {
         throw new AppError(403, 'Solo el administrador puede modificar exclusiones.');
       }
+      if (room.status === 'closed' || hasRoomClosureDateArrived(room.eventDate)) {
+        throw new AppError(403, 'Esta sala ya cerró.');
+      }
       if (room.status === 'drawn') {
         throw new AppError(403, 'El sorteo ya fue realizado.');
       }
@@ -964,6 +1060,9 @@ export class RoomStore {
       const actor = this.authenticate(room, bearerToken);
       if (!actor.isAdmin) {
         throw new AppError(403, 'Solo el administrador puede retirar participantes.');
+      }
+      if (room.status === 'closed' || hasRoomClosureDateArrived(room.eventDate)) {
+        throw new AppError(403, 'Esta sala ya cerró.');
       }
       if (room.status === 'drawn') {
         throw new AppError(403, 'No se pueden retirar participantes después del sorteo.');
@@ -994,6 +1093,9 @@ export class RoomStore {
       const actor = this.authenticate(room, bearerToken);
       if (!actor.isAdmin) {
         throw new AppError(403, 'Solo el administrador puede iniciar el sorteo.');
+      }
+      if (room.status === 'closed' || hasRoomClosureDateArrived(room.eventDate)) {
+        throw new AppError(403, 'Esta sala ya cerró.');
       }
       if (room.status === 'drawn') {
         throw new AppError(409, 'El sorteo ya se realizó anteriormente y está bloqueado.');
@@ -1035,6 +1137,9 @@ export class RoomStore {
 
     const updated = await this.mutateRoom(code, (room) => {
       const actor = this.authenticate(room, bearerToken);
+      if (room.status === 'closed' || hasRoomClosureDateArrived(room.eventDate)) {
+        throw new AppError(403, 'Esta sala ya cerró; el árbol quedó congelado como recuerdo navideño.');
+      }
       const ornaments = Array.isArray(room.ornaments) ? [...room.ornaments] : [];
 
       let targetIndex = -1;
@@ -1117,6 +1222,9 @@ export class RoomStore {
   ): Promise<{ room: PublicRoom; ornamentId: string }> {
     const updated = await this.mutateRoom(code, (room) => {
       const actor = this.authenticate(room, bearerToken);
+      if (room.status === 'closed' || hasRoomClosureDateArrived(room.eventDate)) {
+        throw new AppError(403, 'Esta sala ya cerró; los adornos ya no se pueden retirar.');
+      }
       const ornaments = Array.isArray(room.ornaments) ? [...room.ornaments] : [];
       const target = ornaments.find((o) => o.id === ornamentId);
       if (!target) {
@@ -1133,5 +1241,18 @@ export class RoomStore {
       room: toPublicRoom(updated),
       ornamentId,
     };
+  }
+
+  async deleteRoom(code: string, bearerToken: string | null | undefined): Promise<{ code: string }> {
+    const room = await this.adapter.getRoom(code);
+    if (!room) {
+      throw new AppError(404, 'No encontramos ninguna sala con ese código.');
+    }
+    const actor = this.authenticate(room, bearerToken);
+    if (!actor.isAdmin) {
+      throw new AppError(403, 'Solo el administrador puede eliminar la sala.');
+    }
+    await this.adapter.deleteRoom(room.code);
+    return { code: room.code };
   }
 }

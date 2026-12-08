@@ -8,9 +8,10 @@ create table if not exists public.rooms (
   event_date text not null,
   budget text,
   admin_participates boolean not null default true,
-  status text not null default 'waiting' check (status in ('waiting', 'drawn')),
+  status text not null default 'waiting' check (status in ('waiting', 'drawn', 'closed')),
   version integer not null default 1,
   drawn_at timestamptz,
+  closed_at timestamptz,
   created_at timestamptz not null default now()
 );
 
@@ -66,6 +67,11 @@ create table if not exists public.tree_ornaments (
 
 -- Si ya habías creado la tabla antes con el límite de 1 adorno por persona, elimina esa restricción única:
 alter table public.tree_ornaments drop constraint if exists tree_ornaments_room_code_participant_id_key;
+
+-- Si ya habías creado la tabla rooms sin estado 'closed' o sin closed_at, actualiza la tabla de forma segura:
+alter table public.rooms add column if not exists closed_at timestamptz;
+alter table public.rooms drop constraint if exists rooms_status_check;
+alter table public.rooms add constraint rooms_status_check check (status in ('waiting', 'drawn', 'closed'));
 
 -- Activar RLS sin políticas públicas: bloquea cualquier consulta anon/authenticated directa desde el navegador
 alter table public.rooms enable row level security;

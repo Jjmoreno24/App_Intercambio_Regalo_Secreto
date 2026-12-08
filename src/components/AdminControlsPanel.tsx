@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { Check, Copy, Lock, QrCode, Share2, ShieldAlert, Shuffle, Trash2, UserMinus, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Lock, QrCode, Share2, ShieldAlert, Shuffle, Trash2, UserMinus, X } from 'lucide-react';
+import { formatClosureDateLabel } from '../shared/logic';
 import type { ExclusionPair, PublicRoom } from '../shared/types';
 import { WiltedSnowflakeError } from './FestiveStatusArt';
 
@@ -11,6 +12,7 @@ interface AdminControlsPanelProps {
   onRemoveExclusion: (id: string) => Promise<void>;
   onRemoveParticipant: (participantId: string) => Promise<void>;
   onStartDraw: () => Promise<void>;
+  onDeleteRoom: () => Promise<void>;
   onCopySuccess: () => void;
 }
 
@@ -21,6 +23,7 @@ export default function AdminControlsPanel({
   onRemoveExclusion,
   onRemoveParticipant,
   onStartDraw,
+  onDeleteRoom,
   onCopySuccess,
 }: AdminControlsPanelProps) {
   const [copied, setCopied] = useState(false);
@@ -31,6 +34,8 @@ export default function AdminControlsPanel({
   const [adminErr, setAdminErr] = useState('');
   const [confirmDrawOpen, setConfirmDrawOpen] = useState(false);
   const [busyDraw, setBusyDraw] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [busyDelete, setBusyDelete] = useState(false);
 
   const participating = room.participants.filter((p) => p.isParticipating);
   const inviteUrl =
@@ -94,11 +99,26 @@ export default function AdminControlsPanel({
     }
   };
 
+  const handleConfirmDeleteRoom = async () => {
+    setAdminErr('');
+    setBusyDelete(true);
+    try {
+      await onDeleteRoom();
+      setConfirmDeleteOpen(false);
+    } catch (err) {
+      setAdminErr(err instanceof Error ? err.message : 'No se pudo eliminar la sala.');
+      setConfirmDeleteOpen(false);
+    } finally {
+      setBusyDelete(false);
+    }
+  };
+
   const nameById = (id: string) => room.participants.find((p) => p.id === id)?.name || 'Participante';
 
   return (
     <div className="space-y-4">
-      {/* Compartir invitación */}
+      {/* Compartir invitación (solo mientras no ha cerrado) */}
+      {room.status !== 'closed' && (
       <div className="rounded-xl border border-[#E5B84B]/25 bg-[#060B18]/55 p-3.5 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-[#F6D98A]">Invitar participantes</span>
@@ -143,6 +163,7 @@ export default function AdminControlsPanel({
           </div>
         )}
       </div>
+      )}
 
       {adminErr && <WiltedSnowflakeError message={adminErr} />}
 
@@ -235,7 +256,7 @@ export default function AdminControlsPanel({
         </div>
       )}
 
-      {/* Botón de Iniciar sorteo */}
+      {/* Botón de Iniciar sorteo / Estado */}
       {room.status === 'waiting' ? (
         <button
           type="button"
@@ -253,12 +274,32 @@ export default function AdminControlsPanel({
               : `Iniciar sorteo (${participating.length} participantes)`}
           </span>
         </button>
+      ) : room.status === 'drawn' ? (
+        <div className="flex items-center gap-2 rounded-xl border border-[#E5B84B]/35 bg-[#E5B84B]/10 px-3.5 py-2.5 text-xs text-[#F6D98A]">
+          <Lock className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>El sorteo ya se realizó. La sala cerrará el {formatClosureDateLabel(room.eventDate)}.</span>
+        </div>
       ) : (
         <div className="flex items-center gap-2 rounded-xl border border-[#E5B84B]/35 bg-[#E5B84B]/10 px-3.5 py-2.5 text-xs text-[#F6D98A]">
           <Lock className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>El sorteo ya se realizó y la sala quedó bloqueada.</span>
+          <span>Sala cerrada el {formatClosureDateLabel(room.eventDate)} con recuerdo navideño guardado.</span>
         </div>
       )}
+
+      {/* Zona de administración: Eliminar sala */}
+      <div className="border-t border-[#F8F5EE]/12 pt-3">
+        <button
+          type="button"
+          onClick={() => {
+            setAdminErr('');
+            setConfirmDeleteOpen(true);
+          }}
+          className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#C92A37]/40 bg-[#C92A37]/10 px-3.5 py-2 text-xs font-semibold text-[#FCA5A5] transition-colors hover:bg-[#C92A37]/25 hover:text-[#F8F5EE]"
+        >
+          <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>Eliminar sala permanentemente</span>
+        </button>
+      </div>
 
       {/* Diálogo de confirmación antes de iniciar el sorteo */}
       {confirmDrawOpen && (
@@ -305,6 +346,55 @@ export default function AdminControlsPanel({
                 className="rounded-xl bg-[#C92A37] px-4 py-2 text-sm font-semibold text-[#F8F5EE] hover:bg-[#D93644] disabled:opacity-60"
               >
                 {busyDraw ? 'Sorteando…' : 'Confirmar sorteo'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Diálogo de confirmación antes de eliminar la sala */}
+      {confirmDeleteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-delete-room-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#060B18]/80 p-4"
+        >
+          <div className="glass-panel glass-noise w-full max-w-md rounded-2xl p-6 text-[#F8F5EE]">
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="h-5 w-5 text-[#C92A37]" aria-hidden="true" />
+                <h3 id="confirm-delete-room-title" className="font-display text-xl font-semibold">
+                  ¿Eliminar la sala {room.code}?
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteOpen(false)}
+                aria-label="Cerrar confirmación de eliminación"
+                className="rounded-lg p-1 text-[#F8F5EE]/70 hover:text-[#F8F5EE]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+            <p className="text-sm leading-relaxed text-[#F8F5EE]/80">
+              Se borrarán de forma permanente la sala <strong className="text-[#F6D98A]">{room.name}</strong>,
+              los participantes, las cartas de deseos y todos los adornos del árbol. Esta acción no se puede deshacer.
+            </p>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteOpen(false)}
+                className="rounded-xl border border-[#F8F5EE]/20 px-4 py-2 text-sm font-medium text-[#F8F5EE]/85 hover:bg-[#F8F5EE]/10"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={busyDelete}
+                onClick={() => void handleConfirmDeleteRoom()}
+                className="rounded-xl bg-[#C92A37] px-4 py-2 text-sm font-semibold text-[#F8F5EE] hover:bg-[#D93644] disabled:opacity-60"
+              >
+                {busyDelete ? 'Eliminando…' : 'Sí, eliminar sala'}
               </button>
             </div>
           </div>

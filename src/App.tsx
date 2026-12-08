@@ -1,7 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Camera,
   CheckCircle2,
   Clock3,
+  Download,
   Eye,
   EyeOff,
   FileEdit,
@@ -14,7 +16,12 @@ import {
   X,
 } from 'lucide-react';
 import type { ChristmasStageHandle } from './scene/ChristmasStage';
-import { MAX_ORNAMENTS_PER_PARTICIPANT, TREE_ORNAMENT_SLOTS, extractRoomCode } from './shared/logic';
+import {
+  MAX_ORNAMENTS_PER_PARTICIPANT,
+  TREE_ORNAMENT_SLOTS,
+  extractRoomCode,
+  formatClosureDateLabel,
+} from './shared/logic';
 import type {
   ExclusionPair,
   MePayload,
@@ -28,6 +35,7 @@ import {
   addExclusion,
   clearRoomSession,
   deleteOrnament,
+  deleteRoom,
   getLastRoomCode,
   getMe,
   getPublicRoom,
@@ -40,12 +48,14 @@ import {
   startDraw,
 } from './services/api';
 import { christmasAudio } from './audio/christmasAudio';
+import { generateKeepsakeMockupDataUrl } from './utils/keepsakeMockup';
 import LandingPanel from './components/LandingPanel';
 import WishLetterModal from './components/WishLetterModal';
 import AdminControlsPanel from './components/AdminControlsPanel';
 import RevealCardOverlay from './components/RevealCardOverlay';
 import DecorateTreePanel, { type OrnamentDraft } from './components/DecorateTreePanel';
 import OrnamentDetailPopover from './components/OrnamentDetailPopover';
+import KeepsakeMockupModal from './components/KeepsakeMockupModal';
 import { GrowingTreeLoader, ToastSparkIcon, WiltedSnowflakeError } from './components/FestiveStatusArt';
 
 const LazyChristmasStage = lazy(() => import('./scene/ChristmasStage'));
@@ -88,13 +98,18 @@ export default function App() {
   const [revealOpen, setRevealOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  // Estado de decoración del árbol
+  // Estado de decoración del árbol y recuerdo navideño
   const [decoratePanelOpen, setDecoratePanelOpen] = useState(false);
   const [editingOrnament, setEditingOrnament] = useState<TreeOrnament | null>(null);
   const [pendingDraft, setPendingDraft] = useState<OrnamentDraft | null>(null);
   const [savingOrnament, setSavingOrnament] = useState(false);
   const [selectedOrnament, setSelectedOrnament] = useState<TreeOrnament | null>(null);
   const [showSlotDropdown, setShowSlotDropdown] = useState(false);
+  const [sceneReady, setSceneReady] = useState(false);
+  const [keepsakeModalOpen, setKeepsakeModalOpen] = useState(false);
+  const [keepsakeUrl, setKeepsakeUrl] = useState<string | null>(null);
+  const [generatingKeepsake, setGeneratingKeepsake] = useState(false);
+  const keepsakeAutoKeyRef = useRef<string>('');
 
   const pushToast = useCallback((message: string, kind: ToastItem['kind'] = 'spark') => {
     const id = Date.now() + Math.random();
@@ -227,6 +242,26 @@ export default function App() {
           } else if (msg.type === 'ornament:deleted') {
             setRoom(msg.room);
             setSelectedOrnament((curr) => (curr && curr.id === msg.ornamentId ? null : curr));
+          } else if (msg.type === 'room:closed') {
+            setRoom(msg.room);
+          } else if (msg.type === 'room:deleted') {
+            if (msg.roomCode === room.code) {
+              clearRoomSession(room.code);
+              setRoom(null);
+              setMe(null);
+              setToken(null);
+              setRevealOpen(false);
+              setWishModalOpen(false);
+              setDecoratePanelOpen(false);
+              setKeepsakeModalOpen(false);
+              setKeepsakeUrl(null);
+              setPendingDraft(null);
+              setSelectedOrnament(null);
+              const url = new URL(window.location.href);
+              url.searchParams.delete('sala');
+              window.history.replaceState({}, '', url.toString());
+              setSessionNotice('El administrador eliminó esta sala.');
+            }
           } else if (msg.type === 'room:drawn') {
             setRoom(msg.room);
             try {
@@ -440,6 +475,32 @@ export default function App() {
     }
   };
 
+  const generateKeepsake = useCallback(
+    async (targetRoom: PublicRoom) => {
+      setGeneratingKeepsake(true);
+      try {
+        const treeSnap = await stageRef.current?.captureTreeSnapshot();
+        const url = await generateKeepsakeMockupDataUrl(targetRoom, treeSnap || null);
+        setKeepsakeUrl(url);
+      } finally {
+        setGeneratingKeepsake(false);
+      }
+    },
+    []
+  );
+
+  // Al entrar en una sala cerrada con escena lista, genera automáticamente la captura y postal navideña
+  useEffect(() => {
+    if (!room || room.status !== 'closed' || !sceneReady) return;
+    const key = `${room.code}:${room.version}`;
+    if (keepsakeAutoKeyRef.current === key) return;
+    keepsakeAutoKeyRef.current = key;
+    const timer = window.setTimeout(() => {
+      void generateKeepsake(room);
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [room, sceneReady, generateKeepsake]);
+
   const handleLeaveLocalView = () => {
     if (room) clearRoomSession(room.code);
     setRoom(null);
@@ -448,11 +509,36 @@ export default function App() {
     setRevealOpen(false);
     setWishModalOpen(false);
     setDecoratePanelOpen(false);
+    setKeepsakeModalOpen(false);
+    setKeepsakeUrl(null);
+    keepsakeAutoKeyRef.current = '';
     setPendingDraft(null);
     setSelectedOrnament(null);
     const url = new URL(window.location.href);
     url.searchParams.delete('sala');
     window.history.replaceState({}, '', url.toString());
+  };
+
+  const handleDeleteRoom = async () => {
+    if (!room || !token) return;
+    const codeToClear = room.code;
+    await deleteRoom(codeToClear, token);
+    clearRoomSession(codeToClear);
+    setRoom(null);
+    setMe(null);
+    setToken(null);
+    setRevealOpen(false);
+    setWishModalOpen(false);
+    setDecoratePanelOpen(false);
+    setKeepsakeModalOpen(false);
+    setKeepsakeUrl(null);
+    keepsakeAutoKeyRef.current = '';
+    setPendingDraft(null);
+    setSelectedOrnament(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('sala');
+    window.history.replaceState({}, '', url.toString());
+    pushToast(`Sala ${codeToClear} eliminada permanentemente`, 'snowflake');
   };
 
   const toggleMute = () => {
@@ -494,6 +580,7 @@ export default function App() {
           reduceMotion={reduceMotion}
           placementMode={placementMode}
           editingOrnamentId={pendingDraft?.ornamentId}
+          onSceneReady={() => setSceneReady(true)}
           onSelectSlot={handleSelectSlotOnTree}
           onSelectOrnament={(ornament) => {
             setPendingDraft(null);
@@ -549,7 +636,7 @@ export default function App() {
             />
           </div>
 
-          {room && me && (
+          {room && me && room.status !== 'closed' && (
             <button
               type="button"
               onClick={() => openDecoratePanel()}
@@ -561,6 +648,22 @@ export default function App() {
                   ? `Decorar (${myOrnaments.length}/${MAX_ORNAMENTS_PER_PARTICIPANT})`
                   : 'Decorar árbol'}
               </span>
+            </button>
+          )}
+
+          {room && me && room.status === 'closed' && (
+            <button
+              type="button"
+              onClick={() => {
+                setKeepsakeModalOpen(true);
+                if (!keepsakeUrl && !generatingKeepsake) {
+                  void generateKeepsake(room);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4A94F]/45 bg-[#091124]/88 px-2.5 py-2 text-xs font-medium text-[#F6D98A] shadow-lg transition-colors hover:border-[#D4A94F] hover:bg-[#D4A94F]/15 whitespace-nowrap"
+            >
+              <Camera className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Guardar recuerdo</span>
             </button>
           )}
 
@@ -733,7 +836,7 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Acción principal del participante: Tu carta de deseos o Revelar asignación */}
+              {/* Acción principal del participante: Tu carta de deseos, Sorteo o Recuerdo de sala cerrada */}
               {room.status === 'waiting' ? (
                 me.participant.isParticipating ? (
                   <div className="rounded-xl border border-[#E5B84B]/30 bg-[#060B18]/55 p-4 space-y-3">
@@ -769,7 +872,7 @@ export default function App() {
                     Organizas este intercambio sin participar en el sorteo de regalos.
                   </div>
                 )
-              ) : (
+              ) : room.status === 'drawn' ? (
                 <div className="rounded-xl border border-[#E5B84B]/45 bg-[#E5B84B]/12 p-4 space-y-3">
                   <p className="font-display text-lg font-semibold text-[#F6D98A]">
                     ¡El sorteo ya se realizó!
@@ -794,6 +897,84 @@ export default function App() {
                     <p className="text-xs text-[#F8F5EE]/80">
                       Todos los participantes ya recibieron su asignación secreta.
                     </p>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-[#E5B84B]/45 bg-[#E5B84B]/12 p-4 space-y-3">
+                  <div className="space-y-1">
+                    <p className="font-display text-lg font-semibold text-[#F6D98A]">
+                      Recuerdo navideño · Sala cerrada
+                    </p>
+                    <p className="text-xs text-[#F8F5EE]/80">
+                      Cerrada el {formatClosureDateLabel(room.eventDate)}. Capturamos el árbol y los regalos en una postal navideña para que la guardes.
+                    </p>
+                  </div>
+
+                  {keepsakeUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => setKeepsakeModalOpen(true)}
+                      className="group relative block w-full overflow-hidden rounded-xl border border-[#E5B84B]/40 bg-[#060B18]/70 text-left focus:outline-none focus:ring-2 focus:ring-[#E5B84B]"
+                      aria-label="Ampliar postal de recuerdo navideño"
+                    >
+                      <img
+                        src={keepsakeUrl}
+                        alt={`Vista previa del recuerdo navideño de ${room.name}`}
+                        className="h-40 w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                      />
+                    </button>
+                  ) : (
+                    <div className="flex h-36 items-center justify-center rounded-xl border border-[#E5B84B]/25 bg-[#060B18]/60 p-3">
+                      <GrowingTreeLoader label="Creando postal del recuerdo…" />
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {keepsakeUrl ? (
+                      <a
+                        href={keepsakeUrl}
+                        download={`recuerdo-${room.code.toLowerCase()}.png`}
+                        className="flex items-center justify-center gap-2 rounded-xl bg-[#E5B84B] px-3.5 py-2.5 text-xs font-semibold text-[#091124] shadow-lg transition-transform hover:bg-[#F6D98A] active:scale-[0.98]"
+                      >
+                        <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>Guardar PNG</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={generatingKeepsake}
+                        onClick={() => void generateKeepsake(room)}
+                        className="flex items-center justify-center gap-2 rounded-xl bg-[#E5B84B] px-3.5 py-2.5 text-xs font-semibold text-[#091124] shadow-lg disabled:opacity-60"
+                      >
+                        <Camera className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>{generatingKeepsake ? 'Capturando…' : 'Capturar recuerdo'}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setKeepsakeModalOpen(true);
+                        if (!keepsakeUrl && !generatingKeepsake) {
+                          void generateKeepsake(room);
+                        }
+                      }}
+                      className="flex items-center justify-center gap-2 rounded-xl border border-[#E5B84B]/45 bg-[#091124]/75 px-3.5 py-2.5 text-xs font-semibold text-[#F6D98A] hover:bg-[#E5B84B]/15"
+                    >
+                      <Camera className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>Ver postal</span>
+                    </button>
+                  </div>
+
+                  {me.assignment && (
+                    <button
+                      type="button"
+                      onClick={() => setRevealOpen(true)}
+                      className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/55 px-3.5 py-2 text-xs font-medium text-[#F8F5EE]/90 hover:border-[#E5B84B]/45"
+                    >
+                      <Gift className="h-3.5 w-3.5 text-[#F6D98A]" aria-hidden="true" />
+                      <span>Recordar mi amigo secreto</span>
+                    </button>
                   )}
                 </div>
               )}
@@ -851,6 +1032,7 @@ export default function App() {
                   onRemoveExclusion={handleRemoveExclusion}
                   onRemoveParticipant={handleRemoveParticipant}
                   onStartDraw={handleStartDraw}
+                  onDeleteRoom={handleDeleteRoom}
                   onCopySuccess={() => pushToast('Enlace copiado para compartir', 'spark')}
                 />
               )}
@@ -870,7 +1052,7 @@ export default function App() {
       )}
 
       {/* Panel compacto Decorar árbol */}
-      {decoratePanelOpen && me && (
+      {decoratePanelOpen && me && room && room.status !== 'closed' && (
         <DecorateTreePanel
           key={editingOrnament?.id || 'new'}
           existingOrnament={editingOrnament}
@@ -907,9 +1089,21 @@ export default function App() {
           currentUserId={me.participant.id}
           isAdmin={me.participant.isAdmin}
           isDeleting={savingOrnament}
+          readOnly={room.status === 'closed'}
           onEdit={(orn) => openDecoratePanel(orn)}
           onDelete={(id) => void handleDeleteOrnament(id)}
           onClose={() => setSelectedOrnament(null)}
+        />
+      )}
+
+      {/* Modal de recuerdo navideño ampliado y descarga PNG */}
+      {keepsakeModalOpen && room && (
+        <KeepsakeMockupModal
+          room={room}
+          mockupUrl={keepsakeUrl}
+          generating={generatingKeepsake}
+          onRegenerate={() => void generateKeepsake(room)}
+          onClose={() => setKeepsakeModalOpen(false)}
         />
       )}
 

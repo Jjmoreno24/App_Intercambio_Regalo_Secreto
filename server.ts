@@ -245,6 +245,19 @@ async function bootstrap() {
     }
   });
 
+  app.delete('/api/rooms/:code', async (req, res, next) => {
+    try {
+      const deleted = await store.deleteRoom(req.params.code, extractBearer(req));
+      broadcastToRoom(deleted.code, {
+        type: 'room:deleted',
+        roomCode: deleted.code,
+      });
+      res.json({ deleted: true, code: deleted.code });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.delete('/api/rooms/:code/ornaments/:ornamentId', async (req, res, next) => {
     try {
       const result = await store.deleteOrnament(

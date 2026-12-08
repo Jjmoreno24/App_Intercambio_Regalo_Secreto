@@ -26,6 +26,7 @@ export interface ChristmasStageHandle {
   playRevealChoreography: (onOpened?: () => void) => void;
   focusTreeOverview: () => void;
   focusFrontForDecoration: () => void;
+  captureTreeSnapshot: () => Promise<string | null>;
 }
 
 interface ChristmasStageProps {
@@ -120,6 +121,10 @@ const ChristmasStage = forwardRef<ChristmasStageHandle, ChristmasStageProps>(
       },
       focusFrontForDecoration: () => {
         actionsRef.current?.focusFrontForDecoration();
+      },
+      captureTreeSnapshot: async () => {
+        if (!actionsRef.current) return null;
+        return actionsRef.current.captureTreeSnapshot();
       },
     }));
 
@@ -796,11 +801,80 @@ const ChristmasStage = forwardRef<ChristmasStageHandle, ChristmasStageProps>(
         }, '-=0.15');
       };
 
+      const captureTreeSnapshot = async (): Promise<string | null> => {
+        if (disposed) return null;
+
+        const prevCamPos = camera.position.clone();
+        const prevTarget = controls.target.clone();
+        const prevAutoRotate = controls.autoRotate;
+        const prevHeroVisible = heroReveal.root.visible;
+        const prevMarkerVis = slotMarkers.map((m) => m.visible);
+        const prevGiftScales = Array.from(giftHandles.values()).map((h) => ({
+          handle: h,
+          scale: h.giftGroup.scale.x,
+        }));
+
+        try {
+          heroReveal.root.visible = false;
+          slotMarkers.forEach((m) => {
+            m.visible = false;
+          });
+          prevGiftScales.forEach(({ handle }) => {
+            handle.giftGroup.scale.setScalar(1);
+          });
+          controls.autoRotate = false;
+          camera.position.set(0, 3.85, 12.2);
+          controls.target.set(0, 2.05, 0);
+          camera.lookAt(controls.target);
+          camera.updateMatrixWorld();
+          controls.update();
+
+          if (bokehPass) {
+            (bokehPass.uniforms as Record<string, { value: number }>)['focus'].value =
+              camera.position.distanceTo(controls.target);
+          }
+          if (composer && !isSoftwareGl) {
+            composer.render();
+          } else {
+            renderer.render(scene, camera);
+          }
+
+          return renderer.domElement.toDataURL('image/png');
+        } catch {
+          return null;
+        } finally {
+          camera.position.copy(prevCamPos);
+          controls.target.copy(prevTarget);
+          camera.lookAt(controls.target);
+          camera.updateMatrixWorld();
+          controls.autoRotate = prevAutoRotate;
+          heroReveal.root.visible = prevHeroVisible;
+          slotMarkers.forEach((m, i) => {
+            m.visible = prevMarkerVis[i];
+          });
+          prevGiftScales.forEach(({ handle, scale }) => {
+            handle.giftGroup.scale.setScalar(scale);
+          });
+          controls.update();
+
+          if (bokehPass) {
+            (bokehPass.uniforms as Record<string, { value: number }>)['focus'].value =
+              camera.position.distanceTo(controls.target);
+          }
+          if (composer && !isSoftwareGl) {
+            composer.render();
+          } else {
+            renderer.render(scene, camera);
+          }
+        }
+      };
+
       actionsRef.current = {
         playEnvelopeChoreography,
         playRevealChoreography,
         focusTreeOverview,
         focusFrontForDecoration,
+        captureTreeSnapshot,
       };
 
       // Loop principal respetando Software WebGL (afterDraw 80ms)

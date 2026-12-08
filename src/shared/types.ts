@@ -14,7 +14,7 @@ export interface WishLetter {
   surpriseNote: string;
 }
 
-export type RoomStatus = 'waiting' | 'drawn';
+export type RoomStatus = 'waiting' | 'drawn' | 'closed';
 
 export interface PublicParticipant {
   id: string;
@@ -78,6 +78,7 @@ export interface PublicRoom {
   status: RoomStatus;
   version: number;
   drawnAt: string | null;
+  closedAt: string | null;
   participants: PublicParticipant[];
   ornaments: TreeOrnament[];
 }
@@ -110,6 +111,8 @@ export type WsEvent =
   | { type: 'participant:ready'; room: PublicRoom; participantId: string; participantName: string }
   | { type: 'participant:removed'; room: PublicRoom; participantId: string }
   | { type: 'room:drawn'; room: PublicRoom }
+  | { type: 'room:closed'; room: PublicRoom }
+  | { type: 'room:deleted'; roomCode: string }
   | { type: 'ornament:updated'; room: PublicRoom; ornament: TreeOrnament }
   | { type: 'ornament:deleted'; room: PublicRoom; ornamentId: string }
   | { type: 'error'; message: string };

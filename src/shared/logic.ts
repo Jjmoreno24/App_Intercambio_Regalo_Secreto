@@ -520,3 +520,43 @@ export function validateOrnamentInput(input: OrnamentInputPayload): {
     },
   };
 }
+
+/**
+ * Calcula el instante UTC en que cierra la sala:
+ * el día siguiente a `eventDate` (YYYY-MM-DD) a las 08:00 UTC (medianoche PST / madrugada en América y mañana en Europa),
+ * evitando cierres prematuros la noche del intercambio por diferencia horaria.
+ */
+export function getRoomClosureTimestamp(eventDate: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec((eventDate || '').trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utcCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() !== month - 1 ||
+    utcCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return Date.UTC(year, month - 1, day + 1, 8, 0, 0, 0);
+}
+
+export function hasRoomClosureDateArrived(eventDate: string, now: Date = new Date()): boolean {
+  const closureTs = getRoomClosureTimestamp(eventDate);
+  if (closureTs === null) return false;
+  return now.getTime() >= closureTs;
+}
+
+export function formatClosureDateLabel(eventDate: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec((eventDate || '').trim());
+  if (!match) return eventDate;
+  const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + 1, 12, 0, 0));
+  return d.toLocaleDateString('es-ES', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}

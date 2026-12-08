@@ -8,6 +8,7 @@ interface OrnamentDetailPopoverProps {
   currentUserId: string;
   isAdmin: boolean;
   isDeleting: boolean;
+  readOnly?: boolean;
   onEdit: (ornament: TreeOrnament) => void;
   onDelete: (ornamentId: string) => void;
   onClose: () => void;
@@ -37,12 +38,13 @@ export default function OrnamentDetailPopover({
   currentUserId,
   isAdmin,
   isDeleting,
+  readOnly = false,
   onEdit,
   onDelete,
   onClose,
 }: OrnamentDetailPopoverProps) {
   const author = participants.find((p) => p.id === ornament.participantId);
-  const canModify = ornament.participantId === currentUserId || isAdmin;
+  const canModify = !readOnly && (ornament.participantId === currentUserId || isAdmin);
   const colorName = ORNAMENT_PALETTE.find((c) => c.hex === ornament.color)?.label || '';
   const slotLabel = TREE_ORNAMENT_SLOTS.find((s) => s.id === ornament.slotId)?.label || 'Rama del árbol';
 

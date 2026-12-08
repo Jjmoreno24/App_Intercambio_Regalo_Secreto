@@ -231,3 +231,13 @@ export function deleteOrnament(code: string, token: string, ornamentId: string) 
     token
   );
 }
+
+export function deleteRoom(code: string, token: string) {
+  return apiFetch<{ deleted: boolean; code: string }>(
+    `/api/rooms/${encodeURIComponent(code)}`,
+    {
+      method: 'DELETE',
+    },
+    token
+  );
+}

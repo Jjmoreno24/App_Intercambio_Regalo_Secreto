@@ -6,6 +6,9 @@ import {
   computeSecretSantaDraw,
   deriveParticipantColor,
   extractRoomCode,
+  formatClosureDateLabel,
+  getRoomClosureTimestamp,
+  hasRoomClosureDateArrived,
   normalizeParticipantName,
   sanitizeOrnamentText,
   suggestNameAlternatives,
@@ -157,4 +160,14 @@ test('validateOrnamentInput enforces 5-color palette, types, finishes, shapes, a
     slotId: 'invalid-slot',
   });
   assert.equal(badSlot.valid, false);
+});
+
+test('hasRoomClosureDateArrived closes on the day after eventDate without premature UTC-midnight cutoff', () => {
+  assert.equal(getRoomClosureTimestamp('2026-02-31'), null);
+  assert.equal(hasRoomClosureDateArrived('2026-12-24', new Date('2026-12-24T23:59:59Z')), false);
+  // Todavía noche del 24 de diciembre en América (05:00Z del 25 = 23:00 del 24 CST)
+  assert.equal(hasRoomClosureDateArrived('2026-12-24', new Date('2026-12-25T05:00:00Z')), false);
+  // Día siguiente (08:00Z del 25 de diciembre)
+  assert.equal(hasRoomClosureDateArrived('2026-12-24', new Date('2026-12-25T08:00:00Z')), true);
+  assert.match(formatClosureDateLabel('2026-12-24'), /25.*diciembre.*2026/i);
 });
