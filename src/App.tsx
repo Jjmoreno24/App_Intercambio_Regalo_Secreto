@@ -1,0 +1,913 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Clock3,
+  Eye,
+  EyeOff,
+  FileEdit,
+  Gift,
+  LogOut,
+  Sparkles,
+  TreePine,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import type { ChristmasStageHandle } from './scene/ChristmasStage';
+import { TREE_ORNAMENT_SLOTS, extractRoomCode } from './shared/logic';
+import type {
+  ExclusionPair,
+  MePayload,
+  OrnamentSlot,
+  PublicRoom,
+  TreeOrnament,
+  WishLetter,
+  WsEvent,
+} from './shared/types';
+import {
+  addExclusion,
+  clearRoomSession,
+  deleteOrnament,
+  getLastRoomCode,
+  getMe,
+  getPublicRoom,
+  loadRoomSession,
+  removeExclusion,
+  removeParticipant,
+  saveLetter,
+  saveOrnament,
+  saveRoomSession,
+  startDraw,
+} from './services/api';
+import { christmasAudio } from './audio/christmasAudio';
+import LandingPanel from './components/LandingPanel';
+import WishLetterModal from './components/WishLetterModal';
+import AdminControlsPanel from './components/AdminControlsPanel';
+import RevealCardOverlay from './components/RevealCardOverlay';
+import DecorateTreePanel, { type OrnamentDraft } from './components/DecorateTreePanel';
+import OrnamentDetailPopover from './components/OrnamentDetailPopover';
+import { GrowingTreeLoader, ToastSparkIcon, WiltedSnowflakeError } from './components/FestiveStatusArt';
+
+const LazyChristmasStage = lazy(() => import('./scene/ChristmasStage'));
+
+interface ToastItem {
+  id: number;
+  message: string;
+  kind: 'snowflake' | 'spark' | 'error';
+}
+
+export default function App() {
+  const stageRef = useRef<ChristmasStageHandle | null>(null);
+  const revealTriggeredRef = useRef(false);
+
+  const [room, setRoom] = useState<PublicRoom | null>(null);
+  const [me, setMe] = useState<MePayload | null>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [initialRoomCode, setInitialRoomCode] = useState<string>('');
+  const [loadingSession, setLoadingSession] = useState(true);
+  const [sessionNotice, setSessionNotice] = useState('');
+
+  // Preferencias de accesibilidad y audio
+  const [reduceMotion, setReduceMotion] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const saved = localStorage.getItem('regalo_secreto_reduce_motion');
+    if (saved !== null) return saved === '1';
+    return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  });
+  const [hasManualMotionPref, setHasManualMotionPref] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return localStorage.getItem('regalo_secreto_reduce_motion') !== null;
+  });
+  const [treeFocusMode, setTreeFocusMode] = useState(false);
+
+  const [audioMuted, setAudioMuted] = useState(() => christmasAudio.getPrefs().muted);
+  const [audioVolume, setAudioVolume] = useState(() => christmasAudio.getPrefs().volume);
+
+  const [wishModalOpen, setWishModalOpen] = useState(false);
+  const [savingLetter, setSavingLetter] = useState(false);
+  const [revealOpen, setRevealOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // Estado de decoración del árbol
+  const [decoratePanelOpen, setDecoratePanelOpen] = useState(false);
+  const [editingOrnament, setEditingOrnament] = useState<TreeOrnament | null>(null);
+  const [pendingDraft, setPendingDraft] = useState<OrnamentDraft | null>(null);
+  const [savingOrnament, setSavingOrnament] = useState(false);
+  const [selectedOrnament, setSelectedOrnament] = useState<TreeOrnament | null>(null);
+  const [showSlotDropdown, setShowSlotDropdown] = useState(false);
+
+  const pushToast = useCallback((message: string, kind: ToastItem['kind'] = 'spark') => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-2), { id, message, kind }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+  }, []);
+
+  // Sincronizar clase .reduce-motion y respetar cambios del sistema prefers-reduced-motion
+  useEffect(() => {
+    document.documentElement.classList.toggle('reduce-motion', reduceMotion);
+  }, [reduceMotion]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (e: MediaQueryListEvent) => {
+      if (!hasManualMotionPref) {
+        setReduceMotion(e.matches);
+      }
+    };
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, [hasManualMotionPref]);
+
+  const handleToggleReduceMotion = () => {
+    setReduceMotion((prev) => {
+      const next = !prev;
+      setHasManualMotionPref(true);
+      localStorage.setItem('regalo_secreto_reduce_motion', next ? '1' : '0');
+      return next;
+    });
+  };
+
+  // Restaurar sesión desde URL (?sala=...) o localStorage al iniciar
+  useEffect(() => {
+    let active = true;
+    async function restore() {
+      const params = new URLSearchParams(window.location.search);
+      const urlRoomParam = params.get('sala') || params.get('code') || '';
+      const pathMatch = window.location.pathname.match(/\/sala\/([A-Za-z0-9-]+)/i);
+      const urlCode = extractRoomCode(urlRoomParam || (pathMatch ? pathMatch[1] : ''));
+      const targetCode = urlCode || getLastRoomCode();
+
+      if (urlCode) {
+        setInitialRoomCode(urlCode);
+      }
+
+      if (!targetCode) {
+        if (active) setLoadingSession(false);
+        return;
+      }
+
+      const saved = loadRoomSession(targetCode);
+      if (saved) {
+        try {
+          const data = await getMe(saved.roomCode, saved.token);
+          if (!active) return;
+          setRoom(data.room);
+          setMe(data.me);
+          setToken(saved.token);
+          setLoadingSession(false);
+          return;
+        } catch {
+          clearRoomSession(targetCode);
+        }
+      }
+
+      if (urlCode) {
+        try {
+          await getPublicRoom(urlCode);
+        } catch {
+          if (active) setSessionNotice('El enlace de sala ya no existe o expiró.');
+        }
+      }
+      if (active) setLoadingSession(false);
+    }
+    void restore();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Conexión WebSocket en tiempo real para la sala activa
+  useEffect(() => {
+    if (!room?.code || !token) return;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let closedByUser = false;
+
+    const connect = () => {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      ws.onopen = () => {
+        ws?.send(JSON.stringify({ type: 'subscribe', roomCode: room.code }));
+      };
+      ws.onmessage = async (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as WsEvent;
+          if (msg.type === 'room:state') {
+            setRoom(msg.room);
+          } else if (msg.type === 'participant:joined') {
+            setRoom(msg.room);
+            if (msg.participant.id !== me?.participant.id) {
+              christmasAudio.playJoinChime();
+              pushToast(`${msg.participant.name} se unió a la sala`, 'snowflake');
+            }
+          } else if (msg.type === 'participant:ready') {
+            setRoom(msg.room);
+            if (msg.participantId !== me?.participant.id) {
+              pushToast(`${msg.participantName} selló su carta de deseos`, 'spark');
+            }
+          } else if (msg.type === 'participant:removed') {
+            setRoom(msg.room);
+            if (msg.participantId === me?.participant.id) {
+              clearRoomSession(room.code);
+              setRoom(null);
+              setMe(null);
+              setToken(null);
+              setSessionNotice('El administrador te retiró de la sala antes del sorteo.');
+            }
+          } else if (msg.type === 'ornament:updated') {
+            setRoom(msg.room);
+            setSelectedOrnament((curr) => (curr && curr.id === msg.ornament.id ? msg.ornament : curr));
+            if (msg.ornament.participantId !== me?.participant.id) {
+              const authorLabel = msg.ornament.fromName || 'Un participante';
+              pushToast(`${authorLabel} decoró el árbol`, 'spark');
+            }
+          } else if (msg.type === 'ornament:deleted') {
+            setRoom(msg.room);
+            setSelectedOrnament((curr) => (curr && curr.id === msg.ornamentId ? null : curr));
+          } else if (msg.type === 'room:drawn') {
+            setRoom(msg.room);
+            try {
+              const refreshed = await getMe(room.code, token);
+              setRoom(refreshed.room);
+              setMe(refreshed.me);
+              if (refreshed.me.assignment && !revealTriggeredRef.current) {
+                revealTriggeredRef.current = true;
+                christmasAudio.playRevealFanfare();
+                if (stageRef.current) {
+                  stageRef.current.playRevealChoreography(() => setRevealOpen(true));
+                } else {
+                  setRevealOpen(true);
+                }
+              }
+            } catch {
+              // Ignorar
+            }
+          }
+        } catch {
+          // Ignorar mensajes inválidos
+        }
+      };
+      ws.onclose = () => {
+        if (!closedByUser) {
+          reconnectTimer = window.setTimeout(connect, 2500);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closedByUser = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [room?.code, token, me?.participant.id, pushToast]);
+
+  const handleAuthSuccess = async (
+    nextRoom: PublicRoom,
+    nextToken: string,
+    participantId: string,
+    isNewRoom: boolean
+  ) => {
+    saveRoomSession({ roomCode: nextRoom.code, token: nextToken, participantId });
+    setToken(nextToken);
+    setRoom(nextRoom);
+    setSessionNotice('');
+
+    const url = new URL(window.location.href);
+    url.searchParams.set('sala', nextRoom.code);
+    window.history.replaceState({}, '', url.toString());
+
+    const meRes = await getMe(nextRoom.code, nextToken);
+    setRoom(meRes.room);
+    setMe(meRes.me);
+    pushToast(
+      isNewRoom ? `Sala ${nextRoom.code} creada con éxito` : `Bienvenido a ${nextRoom.name}`,
+      'spark'
+    );
+  };
+
+  const handleSaveLetter = async (payload: WishLetter) => {
+    if (!room || !token || !me) return;
+    setSavingLetter(true);
+    try {
+      const res = await saveLetter(room.code, token, payload);
+      setRoom(res.room);
+      setMe(res.me);
+      setWishModalOpen(false);
+      christmasAudio.playEnvelopeWhoosh();
+
+      if (stageRef.current) {
+        stageRef.current.playEnvelopeChoreography(me.participant.id, () => {
+          christmasAudio.playGiftFlashChime();
+          pushToast('Tu carta quedó sellada en tu regalo', 'spark');
+        });
+      } else {
+        christmasAudio.playGiftFlashChime();
+        pushToast('Tu carta quedó sellada en tu regalo', 'spark');
+      }
+    } finally {
+      setSavingLetter(false);
+    }
+  };
+
+  const handleAddExclusion = async (aId: string, bId: string) => {
+    if (!room || !token) return;
+    const res = await addExclusion(room.code, token, aId, bId);
+    setRoom(res.room);
+    setMe((prev) => (prev ? { ...prev, exclusions: res.exclusions } : prev));
+    pushToast('Exclusión agregada', 'snowflake');
+  };
+
+  const handleRemoveExclusion = async (exclusionId: string) => {
+    if (!room || !token) return;
+    const res = await removeExclusion(room.code, token, exclusionId);
+    setRoom(res.room);
+    setMe((prev) => (prev ? { ...prev, exclusions: res.exclusions } : prev));
+  };
+
+  const handleRemoveParticipant = async (participantId: string) => {
+    if (!room || !token) return;
+    const res = await removeParticipant(room.code, token, participantId);
+    setRoom(res.room);
+    setMe((prev) => (prev ? { ...prev, exclusions: res.exclusions } : prev));
+    pushToast('Participante retirado de la sala', 'snowflake');
+  };
+
+  const handleStartDraw = async () => {
+    if (!room || !token) return;
+    const res = await startDraw(room.code, token);
+    setRoom(res.room);
+    setMe(res.me);
+    if (res.me.assignment && !revealTriggeredRef.current) {
+      revealTriggeredRef.current = true;
+      christmasAudio.playRevealFanfare();
+      if (stageRef.current) {
+        stageRef.current.playRevealChoreography(() => setRevealOpen(true));
+      } else {
+        setRevealOpen(true);
+      }
+    } else if (!res.me.assignment) {
+      pushToast('¡El sorteo ha concluido con éxito!', 'spark');
+    }
+  };
+
+  const myOrnament = useMemo(() => {
+    if (!room || !me) return null;
+    return (room.ornaments || []).find((o) => o.participantId === me.participant.id) || null;
+  }, [room, me]);
+
+  const availableSlots = useMemo(() => {
+    if (!room) return [];
+    const editId = pendingDraft?.ornamentId;
+    const occupied = new Set(
+      (room.ornaments || []).filter((o) => o.id !== editId).map((o) => o.slotId)
+    );
+    return TREE_ORNAMENT_SLOTS.filter((s) => !occupied.has(s.id));
+  }, [room, pendingDraft?.ornamentId]);
+
+  const openDecoratePanel = (targetOrnament?: TreeOrnament | null) => {
+    christmasAudio.unlockAndStart();
+    setSelectedOrnament(null);
+    setPendingDraft(null);
+    setEditingOrnament(targetOrnament !== undefined ? targetOrnament : myOrnament);
+    setDecoratePanelOpen(true);
+  };
+
+  const handleStartPlacement = (draft: OrnamentDraft) => {
+    setPendingDraft(draft);
+    setDecoratePanelOpen(false);
+    setShowSlotDropdown(false);
+    stageRef.current?.focusFrontForDecoration();
+  };
+
+  const commitOrnamentToSlot = async (draft: OrnamentDraft, slotId: string) => {
+    if (!room || !token) return;
+    setSavingOrnament(true);
+    try {
+      const res = await saveOrnament(room.code, token, {
+        type: draft.type,
+        color: draft.color,
+        finish: draft.finish,
+        ribbonColor: draft.ribbonColor,
+        shape: draft.shape,
+        slotId,
+        fromName: draft.fromName,
+        note: draft.note,
+        ornamentId: draft.ornamentId,
+      });
+      setRoom(res.room);
+      setPendingDraft(null);
+      setDecoratePanelOpen(false);
+      setEditingOrnament(null);
+      setShowSlotDropdown(false);
+      christmasAudio.playGiftFlashChime();
+      pushToast('¡Tu adorno ya brilla en el árbol!', 'spark');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'No se pudo colgar el adorno.', 'error');
+    } finally {
+      setSavingOrnament(false);
+    }
+  };
+
+  const handleSelectSlotOnTree = (slot: OrnamentSlot) => {
+    if (!pendingDraft || savingOrnament) return;
+    void commitOrnamentToSlot(pendingDraft, slot.id);
+  };
+
+  const handleDeleteOrnament = async (ornamentId: string) => {
+    if (!room || !token) return;
+    setSavingOrnament(true);
+    try {
+      const res = await deleteOrnament(room.code, token, ornamentId);
+      setRoom(res.room);
+      setSelectedOrnament(null);
+      setDecoratePanelOpen(false);
+      setEditingOrnament(null);
+      pushToast('Adorno retirado del árbol', 'snowflake');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'No se pudo retirar el adorno.', 'error');
+    } finally {
+      setSavingOrnament(false);
+    }
+  };
+
+  const handleLeaveLocalView = () => {
+    if (room) clearRoomSession(room.code);
+    setRoom(null);
+    setMe(null);
+    setToken(null);
+    setRevealOpen(false);
+    setWishModalOpen(false);
+    setDecoratePanelOpen(false);
+    setPendingDraft(null);
+    setSelectedOrnament(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('sala');
+    window.history.replaceState({}, '', url.toString());
+  };
+
+  const toggleMute = () => {
+    christmasAudio.unlockAndStart();
+    const next = !audioMuted;
+    setAudioMuted(next);
+    christmasAudio.setMuted(next);
+  };
+
+  const handleVolumeChange = (val: number) => {
+    christmasAudio.unlockAndStart();
+    setAudioVolume(val);
+    setAudioMuted(val <= 0.01);
+    christmasAudio.setVolume(val);
+  };
+
+  const exclusions: ExclusionPair[] = me?.exclusions || [];
+  const participatingCount = room ? room.participants.filter((p) => p.isParticipating).length : 0;
+  const readyCount = room ? room.participants.filter((p) => p.isParticipating && p.isReady).length : 0;
+  const placementMode = pendingDraft !== null;
+
+  return (
+    <div
+      data-app-state={room ? `room-${room.status}` : 'landing'}
+      className="relative h-screen w-screen overflow-hidden bg-[radial-gradient(ellipse_at_center,#0F1B35_0%,#091124_52%,#060B18_100%)] text-[#F8F5EE]"
+    >
+      {/* Escena 3D a calidad completa */}
+      <Suspense
+        fallback={
+          <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,#0F1B35_0%,#060B18_100%)]">
+            <GrowingTreeLoader label="Encendiendo el árbol navideño…" />
+          </div>
+        }
+      >
+        <LazyChristmasStage
+          ref={stageRef}
+          participants={room?.participants || []}
+          ornaments={room?.ornaments || []}
+          reduceMotion={reduceMotion}
+          placementMode={placementMode}
+          editingOrnamentId={pendingDraft?.ornamentId}
+          onSelectSlot={handleSelectSlotOnTree}
+          onSelectOrnament={(ornament) => {
+            setPendingDraft(null);
+            setDecoratePanelOpen(false);
+            setSelectedOrnament(ornament);
+          }}
+        />
+      </Suspense>
+
+      {/* HUD superior minimalista en esquinas */}
+      <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-start justify-between gap-2 p-3 sm:p-5">
+        <div className="pointer-events-auto flex flex-col gap-0.5 rounded-2xl border border-[#E5B84B]/25 bg-[#091124]/88 px-3.5 py-2 shadow-lg">
+          <div className="flex items-center gap-2">
+            <span className="font-display text-lg sm:text-xl font-semibold tracking-tight text-[#F6D98A] whitespace-nowrap">
+              Regalo Secreto
+            </span>
+          </div>
+          {room && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#F8F5EE]/75 tabular-nums">
+              <span className="font-medium text-[#F8F5EE]">{room.name}</span>
+              <span aria-hidden="true">·</span>
+              <span>{room.eventDate}</span>
+              {room.budget && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{room.budget}</span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Controles HUD persistentes */}
+        <nav aria-label="Controles de escena y accesibilidad" className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+          <div className="flex items-center gap-1.5 rounded-xl border border-[#E5B84B]/25 bg-[#091124]/88 px-2.5 py-1.5 shadow-lg">
+            <button
+              type="button"
+              onClick={toggleMute}
+              aria-label={audioMuted ? 'Activar música y efectos' : 'Silenciar audio'}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[#F6D98A] transition-colors hover:bg-[#E5B84B]/15"
+            >
+              {audioMuted ? <VolumeX className="h-4 w-4" aria-hidden="true" /> : <Volume2 className="h-4 w-4" aria-hidden="true" />}
+            </button>
+            <input
+              type="range"
+              aria-label="Volumen maestro"
+              min={0}
+              max={1}
+              step={0.05}
+              value={audioMuted ? 0 : audioVolume}
+              onChange={(e) => handleVolumeChange(Number(e.target.value))}
+              className="hidden w-16 accent-[#E5B84B] sm:block"
+            />
+          </div>
+
+          {room && me && (
+            <button
+              type="button"
+              onClick={() => openDecoratePanel(myOrnament)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#D4A94F]/45 bg-[#091124]/88 px-2.5 py-2 text-xs font-medium text-[#F6D98A] shadow-lg transition-colors hover:border-[#D4A94F] hover:bg-[#D4A94F]/15 whitespace-nowrap"
+            >
+              <TreePine className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{myOrnament ? 'Mi adorno' : 'Decorar árbol'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleToggleReduceMotion}
+            aria-pressed={reduceMotion}
+            aria-label="Reducir animaciones"
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs font-medium shadow-lg transition-colors whitespace-nowrap ${
+              reduceMotion
+                ? 'border-[#E5B84B] bg-[#E5B84B] text-[#091124]'
+                : 'border-[#E5B84B]/25 bg-[#091124]/88 text-[#F8F5EE] hover:border-[#E5B84B]/60'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline">Reducir animaciones</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setTreeFocusMode((v) => {
+                const next = !v;
+                if (next) stageRef.current?.focusTreeOverview();
+                return next;
+              });
+            }}
+            aria-pressed={treeFocusMode}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium shadow-lg transition-colors whitespace-nowrap ${
+              treeFocusMode
+                ? 'border-[#E5B84B] bg-[#E5B84B] text-[#091124]'
+                : 'border-[#E5B84B]/25 bg-[#091124]/88 text-[#F8F5EE] hover:border-[#E5B84B]/60'
+            }`}
+          >
+            {treeFocusMode ? <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> : <Eye className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+            <span>{treeFocusMode ? 'Mostrar panel' : 'Ver árbol 3D'}</span>
+          </button>
+        </nav>
+      </header>
+
+      {/* Banner interactivo durante colocación de adorno */}
+      {placementMode && pendingDraft && (
+        <div
+          role="region"
+          aria-label="Seleccionar rama del árbol"
+          className="pointer-events-auto fixed bottom-4 left-1/2 z-40 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 sm:bottom-6"
+        >
+          <div className="glass-panel glass-noise animate-wish-reveal rounded-2xl p-4 shadow-2xl space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="font-display text-base font-semibold text-[#F6D98A]">
+                  Elige dónde colgarlo
+                </p>
+                <p className="text-xs text-[#F8F5EE]/80">
+                  Gira el árbol si lo deseas y toca uno de los puntos dorados entre las ramas.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingDraft(null);
+                  setShowSlotDropdown(false);
+                }}
+                aria-label="Cancelar colocación"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[#F8F5EE]/15 text-[#F8F5EE]/75 hover:text-[#F8F5EE]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {showSlotDropdown && availableSlots.length > 0 && (
+              <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-[#D4A94F]/25 bg-[#060B18]/80 p-2">
+                {availableSlots.map((slot) => (
+                  <button
+                    key={slot.id}
+                    type="button"
+                    disabled={savingOrnament}
+                    onClick={() => void commitOrnamentToSlot(pendingDraft, slot.id)}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-[#F8F5EE] hover:bg-[#D4A94F]/20"
+                  >
+                    <span>{slot.label}</span>
+                    <span className="text-[#F6D98A]">Colgar aquí</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSlotDropdown((v) => !v)}
+                className="rounded-xl border border-[#D4A94F]/40 px-3 py-1.5 text-xs font-medium text-[#F6D98A] hover:bg-[#D4A94F]/15"
+              >
+                {showSlotDropdown ? 'Ocultar lista' : `Elegir de lista (${availableSlots.length})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingDraft(null);
+                  setDecoratePanelOpen(true);
+                }}
+                className="rounded-xl border border-[#F8F5EE]/20 px-3 py-1.5 text-xs text-[#F8F5EE]/80 hover:border-[#F8F5EE]/45"
+              >
+                Volver al diseño
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Notificaciones toast con copo o chispa dorada */}
+      <div
+        aria-live="polite"
+        className="pointer-events-none fixed bottom-4 right-4 z-50 flex flex-col items-end gap-2"
+      >
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className="animate-wish-reveal flex items-center gap-2 rounded-full border border-[#E5B84B]/45 bg-[#091124]/92 px-4 py-2 text-xs font-medium text-[#F8F5EE] shadow-xl"
+          >
+            <ToastSparkIcon kind={t.kind} />
+            <span>{t.message}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* Contenido principal flotante (oculto cuando se activa "Ver árbol 3D" o durante colocación) */}
+      {!treeFocusMode && !placementMode && (
+        <main className="pointer-events-none relative z-20 flex h-full w-full items-end justify-center pt-20 sm:items-center sm:justify-start sm:p-8">
+          {loadingSession ? (
+            <div className="pointer-events-auto glass-panel glass-noise w-full max-w-sm rounded-t-3xl sm:rounded-2xl p-6">
+              <GrowingTreeLoader />
+            </div>
+          ) : !room || !me ? (
+            <div className="pointer-events-auto flex w-full max-w-md flex-col gap-3">
+              {sessionNotice && <WiltedSnowflakeError message={sessionNotice} />}
+              <LandingPanel initialRoomInput={initialRoomCode} onSuccess={handleAuthSuccess} />
+            </div>
+          ) : (
+            <section
+              aria-label="Panel de la sala"
+              className="pointer-events-auto glass-panel glass-noise max-h-[78vh] w-full max-w-md overflow-y-auto rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 space-y-5"
+            >
+              {/* Encabezado de sesión en sala */}
+              <div className="flex items-start justify-between gap-3 border-b border-[#F8F5EE]/12 pb-3.5">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="inline-block h-3 w-3 rounded-full border border-[#F8F5EE]/70"
+                      style={{ backgroundColor: me.participant.color }}
+                      aria-hidden="true"
+                    />
+                    <h1 className="font-display text-xl sm:text-2xl font-semibold text-[#F8F5EE]">
+                      Hola, {me.participant.name}
+                    </h1>
+                  </div>
+                  <p className="text-xs text-[#F8F5EE]/70 tabular-nums">
+                    Sala <span className="font-mono-code text-[#F6D98A]">{room.code}</span> · {readyCount}/{participatingCount} listos · {(room.ornaments || []).length} {(room.ornaments || []).length === 1 ? 'adorno' : 'adornos'}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleLeaveLocalView}
+                  aria-label="Salir de esta sala en este dispositivo"
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#F8F5EE]/15 px-2.5 py-1.5 text-xs text-[#F8F5EE]/70 hover:border-[#C92A37]/50 hover:text-[#F8F5EE]"
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Cambiar</span>
+                </button>
+              </div>
+
+              {/* Acción principal del participante: Tu carta de deseos o Revelar asignación */}
+              {room.status === 'waiting' ? (
+                me.participant.isParticipating ? (
+                  <div className="rounded-xl border border-[#E5B84B]/30 bg-[#060B18]/55 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-semibold text-[#F8F5EE]">Tu carta de deseos</p>
+                        <p className="text-xs text-[#F8F5EE]/70">
+                          {me.participant.isReady
+                            ? 'Tu carta ya está sellada. Puedes editarla antes del sorteo.'
+                            : 'Elige entre escribir 1 a 3 ideas o pedir una sorpresa.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        christmasAudio.unlockAndStart();
+                        setWishModalOpen(true);
+                      }}
+                      className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-transform active:scale-[0.98] ${
+                        me.participant.isReady
+                          ? 'border border-[#E5B84B]/55 bg-[#E5B84B]/18 text-[#F6D98A] hover:bg-[#E5B84B]/28'
+                          : 'bg-[#E5B84B] text-[#091124] shadow-lg hover:bg-[#F6D98A]'
+                      }`}
+                    >
+                      <FileEdit className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>{me.participant.isReady ? 'Editar mi carta de deseos' : 'Escribir mi carta de deseos'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-[#F8F5EE]/15 bg-[#060B18]/45 px-3.5 py-3 text-xs text-[#F8F5EE]/80">
+                    Organizas este intercambio sin participar en el sorteo de regalos.
+                  </div>
+                )
+              ) : (
+                <div className="rounded-xl border border-[#E5B84B]/45 bg-[#E5B84B]/12 p-4 space-y-3">
+                  <p className="font-display text-lg font-semibold text-[#F6D98A]">
+                    ¡El sorteo ya se realizó!
+                  </p>
+                  {me.assignment ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        christmasAudio.playRevealFanfare();
+                        if (stageRef.current) {
+                          stageRef.current.playRevealChoreography(() => setRevealOpen(true));
+                        } else {
+                          setRevealOpen(true);
+                        }
+                      }}
+                      className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#C92A37] px-4 py-3 text-sm font-semibold text-[#F8F5EE] shadow-lg transition-transform hover:bg-[#D93644] active:scale-[0.98]"
+                    >
+                      <Gift className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>Descubrir a mi amigo secreto</span>
+                    </button>
+                  ) : (
+                    <p className="text-xs text-[#F8F5EE]/80">
+                      Todos los participantes ya recibieron su asignación secreta.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Lista de participantes con revelado escalonado y privacidad total */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs text-[#F8F5EE]/75">
+                  <span className="font-semibold text-[#F8F5EE]">Participantes</span>
+                  <span className="tabular-nums">{room.participants.length} en sala</span>
+                </div>
+
+                <ul className="space-y-1.5">
+                  {room.participants.map((p, idx) => (
+                    <li
+                      key={p.id}
+                      style={{ animationDelay: `${idx * 45}ms` }}
+                      className="animate-wish-reveal flex items-center justify-between gap-2 rounded-xl border border-[#F8F5EE]/10 bg-[#060B18]/50 px-3 py-2"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="h-3 w-3 shrink-0 rounded-full border border-[#F8F5EE]/60"
+                          style={{ backgroundColor: p.color }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-sm font-medium text-[#F8F5EE]">
+                          {p.name}
+                          {p.isAdmin ? ' · Org.' : ''}
+                        </span>
+                      </div>
+
+                      {!p.isParticipating ? (
+                        <span className="text-xs text-[#F8F5EE]/60">Solo organiza</span>
+                      ) : p.isReady ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-[#F6D98A]">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Listo</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-xs text-[#F8F5EE]/60">
+                          <Clock3 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Pendiente</span>
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              {/* Controles de Administrador */}
+              {me.participant.isAdmin && (
+                <AdminControlsPanel
+                  room={room}
+                  exclusions={exclusions}
+                  onAddExclusion={handleAddExclusion}
+                  onRemoveExclusion={handleRemoveExclusion}
+                  onRemoveParticipant={handleRemoveParticipant}
+                  onStartDraw={handleStartDraw}
+                  onCopySuccess={() => pushToast('Enlace copiado para compartir', 'spark')}
+                />
+              )}
+            </section>
+          )}
+        </main>
+      )}
+
+      {/* Modal de Tu carta de deseos */}
+      {wishModalOpen && me && (
+        <WishLetterModal
+          initialLetter={me.letter}
+          isSaving={savingLetter}
+          onSave={handleSaveLetter}
+          onClose={() => setWishModalOpen(false)}
+        />
+      )}
+
+      {/* Panel compacto Decorar árbol */}
+      {decoratePanelOpen && me && (
+        <DecorateTreePanel
+          existingOrnament={editingOrnament}
+          defaultFromName={me.participant.name}
+          reduceMotion={reduceMotion}
+          isSaving={savingOrnament}
+          onStartPlacement={handleStartPlacement}
+          onQuickSaveExisting={
+            editingOrnament
+              ? (draft) => void commitOrnamentToSlot(draft, draft.slotId)
+              : undefined
+          }
+          onDelete={
+            editingOrnament
+              ? (ornamentId) => void handleDeleteOrnament(ornamentId)
+              : undefined
+          }
+          onClose={() => {
+            setDecoratePanelOpen(false);
+            setEditingOrnament(null);
+          }}
+        />
+      )}
+
+      {/* Popover de detalle al tocar un adorno en el árbol */}
+      {selectedOrnament && room && me && !placementMode && !decoratePanelOpen && (
+        <OrnamentDetailPopover
+          ornament={selectedOrnament}
+          participants={room.participants}
+          currentUserId={me.participant.id}
+          isAdmin={me.participant.isAdmin}
+          isDeleting={savingOrnament}
+          onEdit={(orn) => openDecoratePanel(orn)}
+          onDelete={(id) => void handleDeleteOrnament(id)}
+          onClose={() => setSelectedOrnament(null)}
+        />
+      )}
+
+      {/* Overlay de revelación final */}
+      {revealOpen && me?.assignment && (
+        <RevealCardOverlay
+          assignment={me.assignment}
+          onClose={() => {
+            setRevealOpen(false);
+            stageRef.current?.focusTreeOverview();
+          }}
+        />
+      )}
+    </div>
+  );
+}

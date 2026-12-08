@@ -1,0 +1,6 @@
+{
+  "name": "Regalo Secreto",
+  "description": "Organiza intercambios de regalos tipo amigo secreto con escena 3D navideña interactiva, listas de deseos privadas y sorteo en tiempo real.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

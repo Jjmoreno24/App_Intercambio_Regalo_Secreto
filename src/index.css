@@ -1,0 +1,146 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: "Playfair Display", Georgia, serif;
+    --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, monospace;
+    --bg-void: #060B18;
+    --bg-night: #091124;
+    --bg-navy: #0F1B35;
+    --gold: #E5B84B;
+    --gold-light: #F6D98A;
+    --crimson: #C92A37;
+    --pine: #1D6F42;
+    --ivory: #F8F5EE;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    color-scheme: dark;
+    font-family: var(--font-sans);
+    background-color: var(--bg-void);
+    color: var(--ivory);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-sans-ui {
+  font-family: var(--font-sans);
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Sutil grano sobre paneles de vidrio esmerilado para textura táctil */
+.glass-panel {
+  position: relative;
+  background: linear-gradient(
+    145deg,
+    rgba(15, 27, 53, 0.86) 0%,
+    rgba(9, 17, 36, 0.92) 100%
+  );
+  border: 1px solid rgba(229, 184, 75, 0.28);
+  box-shadow:
+    0 20px 50px -12px rgba(6, 11, 24, 0.72),
+    0 0 28px -6px rgba(229, 184, 75, 0.14),
+    inset 0 1px 0 rgba(248, 245, 238, 0.08);
+}
+
+.glass-noise::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0.045;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* Micro-interacción de validación con vibración horizontal */
+@keyframes field-shake {
+  0%, 100% { transform: translateX(0); }
+  18% { transform: translateX(-6px); }
+  36% { transform: translateX(6px); }
+  54% { transform: translateX(-4px); }
+  72% { transform: translateX(4px); }
+  90% { transform: translateX(-2px); }
+}
+
+.animate-shake {
+  animation: field-shake 0.36s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+@keyframes surprise-shimmer {
+  0%, 100% {
+    box-shadow: 0 0 16px rgba(229, 184, 75, 0.14), inset 0 0 12px rgba(246, 217, 138, 0.06);
+  }
+  50% {
+    box-shadow: 0 0 26px rgba(229, 184, 75, 0.28), inset 0 0 18px rgba(246, 217, 138, 0.14);
+  }
+}
+
+.surprise-glow {
+  animation: surprise-shimmer 3.2s ease-in-out infinite;
+}
+
+@keyframes wish-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-wish-reveal {
+  animation: wish-reveal 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Respeto a prefers-reduced-motion y clase .reduce-motion */
+@media (prefers-reduced-motion: reduce) {
+  .animate-shake,
+  .surprise-glow,
+  .animate-wish-reveal {
+    animation: none !important;
+  }
+}
+
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+/* Barra de desplazamiento sutil */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(9, 17, 36, 0.4);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(229, 184, 75, 0.32);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(229, 184, 75, 0.55);
+}
