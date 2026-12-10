@@ -5,6 +5,7 @@ import {
   TREE_ORNAMENT_SLOTS,
   computeSecretSantaDraw,
   deriveParticipantColor,
+  extractRecoveryFromInput,
   extractRoomCode,
   formatClosureDateLabel,
   getRoomClosureTimestamp,
@@ -24,6 +25,10 @@ test('extractRoomCode accepts bare codes and full URLs', () => {
   assert.equal(extractRoomCode('https://regalosecreto.app/sala/FIESTA26#top'), 'FIESTA26');
   assert.equal(extractRoomCode(''), null);
   assert.equal(extractRoomCode('ab'), null);
+
+  const rec = extractRecoveryFromInput('https://regalosecreto.app/?sala=nav-4821#llave=secreto123');
+  assert.equal(rec.code, 'NAV-4821');
+  assert.equal(rec.key, 'secreto123');
 });
 
 test('normalizeParticipantName and suggestNameAlternatives ignore case and accents', () => {

@@ -8,6 +8,7 @@ import {
   EyeOff,
   FileEdit,
   Gift,
+  KeyRound,
   LogOut,
   Sparkles,
   TreePine,
@@ -32,6 +33,7 @@ import type {
   WsEvent,
 } from './shared/types';
 import {
+  ApiClientError,
   addExclusion,
   clearRoomSession,
   deleteOrnament,
@@ -39,6 +41,7 @@ import {
   getLastRoomCode,
   getMe,
   getPublicRoom,
+  issueParticipantRecoveryLink,
   loadRoomSession,
   removeExclusion,
   removeParticipant,
@@ -145,14 +148,53 @@ export default function App() {
     });
   };
 
-  // Restaurar sesión desde URL (?sala=...) o localStorage al iniciar
+  // Restaurar sesión desde URL (?sala=...#llave=...) o localStorage al iniciar y ante cambios de #llave=
   useEffect(() => {
     let active = true;
-    async function restore() {
+
+    const readUrlAuth = () => {
       const params = new URLSearchParams(window.location.search);
       const urlRoomParam = params.get('sala') || params.get('code') || '';
       const pathMatch = window.location.pathname.match(/\/sala\/([A-Za-z0-9-]+)/i);
       const urlCode = extractRoomCode(urlRoomParam || (pathMatch ? pathMatch[1] : ''));
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const hashToken = (hashParams.get('llave') || hashParams.get('token') || '').trim();
+      return { urlCode, hashToken };
+    };
+
+    const authenticateFromHash = async (urlCode: string, hashToken: string): Promise<boolean> => {
+      try {
+        const data = await getMe(urlCode, hashToken);
+        if (!active) return true;
+        saveRoomSession({
+          roomCode: data.room.code,
+          token: hashToken,
+          participantId: data.me.participant.id,
+        });
+        setRoom(data.room);
+        setMe(data.me);
+        setToken(hashToken);
+        setSessionNotice('');
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.hash = '';
+        window.history.replaceState({}, '', cleanUrl.toString());
+        return true;
+      } catch (err) {
+        if (err instanceof ApiClientError && (err.status === 401 || err.status === 404)) {
+          if (active) {
+            setSessionNotice(
+              'Tu enlace personal expiró o ya fue reemplazado. Si tienes un PIN usa "Recuperar", o pide un nuevo enlace al organizador.'
+            );
+          }
+        } else if (active) {
+          setSessionNotice('No pudimos conectar con el servidor ahora mismo. Intenta recargar en un momento.');
+        }
+        return false;
+      }
+    };
+
+    async function restore() {
+      const { urlCode, hashToken } = readUrlAuth();
       const targetCode = urlCode || getLastRoomCode();
 
       if (urlCode) {
@@ -164,6 +206,16 @@ export default function App() {
         return;
       }
 
+      // 1) Si viene con enlace personal (?sala=CODE#llave=TOKEN), autentica directo y limpia el hash de la barra
+      if (urlCode && hashToken) {
+        const ok = await authenticateFromHash(urlCode, hashToken);
+        if (ok) {
+          if (active) setLoadingSession(false);
+          return;
+        }
+      }
+
+      // 2) Restaurar desde localStorage sin borrar la sesión ante fallos temporales de red o reinicios
       const saved = loadRoomSession(targetCode);
       if (saved) {
         try {
@@ -174,8 +226,12 @@ export default function App() {
           setToken(saved.token);
           setLoadingSession(false);
           return;
-        } catch {
-          clearRoomSession(targetCode);
+        } catch (err) {
+          if (err instanceof ApiClientError && (err.status === 401 || err.status === 404)) {
+            clearRoomSession(targetCode);
+          } else if (active) {
+            setSessionNotice('Hubo un problema temporal al conectar con tu sala. Recarga para reintentar.');
+          }
         }
       }
 
@@ -188,9 +244,19 @@ export default function App() {
       }
       if (active) setLoadingSession(false);
     }
+
+    const onHashChange = () => {
+      const { urlCode, hashToken } = readUrlAuth();
+      if (urlCode && hashToken) {
+        void authenticateFromHash(urlCode, hashToken);
+      }
+    };
+
     void restore();
+    window.addEventListener('hashchange', onHashChange);
     return () => {
       active = false;
+      window.removeEventListener('hashchange', onHashChange);
     };
   }, []);
 
@@ -371,6 +437,26 @@ export default function App() {
     pushToast('Participante retirado de la sala', 'snowflake');
   };
 
+  const handleIssueRecoveryLink = async (participantId: string) => {
+    if (!room || !token) {
+      throw new Error('Sesión no disponible.');
+    }
+    const res = await issueParticipantRecoveryLink(room.code, token, participantId);
+    pushToast(`Enlace personal generado para ${res.participantName}`, 'spark');
+    return { participantName: res.participantName, token: res.token };
+  };
+
+  const handleCopyPersonalAccessLink = async () => {
+    if (!room || !token) return;
+    const personalUrl = `${window.location.origin}/?sala=${encodeURIComponent(room.code)}#llave=${encodeURIComponent(token)}`;
+    try {
+      await navigator.clipboard.writeText(personalUrl);
+      pushToast('Enlace personal copiado: guárdalo para no perder tu acceso', 'spark');
+    } catch {
+      pushToast('No pudimos copiar automáticamente tu enlace personal.', 'error');
+    }
+  };
+
   const handleStartDraw = async () => {
     if (!room || !token) return;
     const res = await startDraw(room.code, token);
@@ -506,6 +592,8 @@ export default function App() {
     setRoom(null);
     setMe(null);
     setToken(null);
+    setInitialRoomCode('');
+    setSessionNotice('');
     setRevealOpen(false);
     setWishModalOpen(false);
     setDecoratePanelOpen(false);
@@ -527,6 +615,8 @@ export default function App() {
     setRoom(null);
     setMe(null);
     setToken(null);
+    setInitialRoomCode('');
+    setSessionNotice('');
     setRevealOpen(false);
     setWishModalOpen(false);
     setDecoratePanelOpen(false);
@@ -825,15 +915,28 @@ export default function App() {
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleLeaveLocalView}
-                  aria-label="Salir de esta sala en este dispositivo"
-                  className="inline-flex items-center gap-1 rounded-xl border border-[#F8F5EE]/15 px-2.5 py-1.5 text-xs text-[#F8F5EE]/70 hover:border-[#C92A37]/50 hover:text-[#F8F5EE]"
-                >
-                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Cambiar</span>
-                </button>
+                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyPersonalAccessLink()}
+                    aria-label="Copiar mi enlace personal de acceso"
+                    title="Guarda este enlace privado para volver a entrar desde cualquier navegador"
+                    className="inline-flex items-center gap-1 rounded-xl border border-[#E5B84B]/30 bg-[#E5B84B]/10 px-2.5 py-1.5 text-xs text-[#F6D98A] hover:border-[#E5B84B]/60 hover:bg-[#E5B84B]/20"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Mi acceso</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleLeaveLocalView}
+                    aria-label="Salir de esta sala en este dispositivo"
+                    className="inline-flex items-center gap-1 rounded-xl border border-[#F8F5EE]/15 px-2.5 py-1.5 text-xs text-[#F8F5EE]/70 hover:border-[#C92A37]/50 hover:text-[#F8F5EE]"
+                  >
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Cambiar</span>
+                  </button>
+                </div>
               </div>
 
               {/* Acción principal del participante: Tu carta de deseos, Sorteo o Recuerdo de sala cerrada */}
@@ -1031,6 +1134,7 @@ export default function App() {
                   onAddExclusion={handleAddExclusion}
                   onRemoveExclusion={handleRemoveExclusion}
                   onRemoveParticipant={handleRemoveParticipant}
+                  onIssueRecoveryLink={handleIssueRecoveryLink}
                   onStartDraw={handleStartDraw}
                   onDeleteRoom={handleDeleteRoom}
                   onCopySuccess={() => pushToast('Enlace copiado para compartir', 'spark')}

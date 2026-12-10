@@ -41,6 +41,7 @@ export interface StoredParticipant {
   wishes: WishItem[];
   surpriseNote: string;
   tokenHash: string;
+  pinHash?: string | null;
   joinedAt: string;
 }
 
@@ -76,6 +77,10 @@ export class AppError extends Error {
 
 export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function hashRoomPin(roomCode: string, pin: string): string {
+  return crypto.createHash('sha256').update(`${roomCode.toUpperCase()}:${pin.trim()}`).digest('hex');
 }
 
 export function generateToken(): string {
@@ -303,7 +308,40 @@ function normalizeSupabaseUrl(raw?: string): { url: string; warning?: string } {
 class SupabaseAdapter implements PersistenceAdapter {
   private client: SupabaseClient;
   private readonly ornamentFallbackPath = path.resolve(process.cwd(), '.data/ornaments_fallback.json');
+  private readonly pinsFallbackPath = path.resolve(process.cwd(), '.data/pins_fallback.json');
   private warnedMissingOrnamentsTable = false;
+
+  private readFallbackPins(code: string): Record<string, string> {
+    try {
+      if (!fs.existsSync(this.pinsFallbackPath)) return {};
+      const raw = JSON.parse(fs.readFileSync(this.pinsFallbackPath, 'utf-8')) as Record<string, Record<string, string>>;
+      return raw[code] && typeof raw[code] === 'object' ? raw[code] : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private writeFallbackPins(code: string, participants: StoredParticipant[]) {
+    try {
+      const dir = path.dirname(this.pinsFallbackPath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const current = fs.existsSync(this.pinsFallbackPath)
+        ? (JSON.parse(fs.readFileSync(this.pinsFallbackPath, 'utf-8')) as Record<string, Record<string, string>>)
+        : {};
+      const map: Record<string, string> = {};
+      for (const p of participants) {
+        if (p.pinHash) map[p.id] = p.pinHash;
+      }
+      if (Object.keys(map).length > 0) {
+        current[code] = map;
+      } else {
+        delete current[code];
+      }
+      fs.writeFileSync(this.pinsFallbackPath, JSON.stringify(current, null, 2), 'utf-8');
+    } catch {
+      // Ignorar fallo de disco en respaldo de PIN
+    }
+  }
 
   private isMissingOrnamentsTable(err: { code?: string; message?: string } | null | undefined): boolean {
     if (!err) return false;
@@ -401,6 +439,8 @@ class SupabaseAdapter implements PersistenceAdapter {
       assignments[row.giver_id] = row.recipient_id;
     }
 
+    const fallbackPins = this.readFallbackPins(upper);
+
     return {
       code: roomRow.code,
       name: roomRow.name,
@@ -424,6 +464,7 @@ class SupabaseAdapter implements PersistenceAdapter {
         wishes: Array.isArray(p.wishes) ? p.wishes : [],
         surpriseNote: p.surprise_note || '',
         tokenHash: p.token_hash,
+        pinHash: p.pin_hash || fallbackPins[p.id] || null,
         joinedAt: p.joined_at,
       })),
       exclusions: (exRows || []).map((e) => ({
@@ -469,7 +510,7 @@ class SupabaseAdapter implements PersistenceAdapter {
 
     if (room.participants.length > 0) {
       const admin = room.participants[0];
-      const { error: partErr } = await this.client.from('participants').insert({
+      const insertRow: Record<string, unknown> = {
         id: admin.id,
         room_code: room.code,
         name: admin.name,
@@ -483,7 +524,17 @@ class SupabaseAdapter implements PersistenceAdapter {
         surprise_note: admin.surpriseNote,
         token_hash: admin.tokenHash,
         joined_at: admin.joinedAt,
-      });
+      };
+      if (admin.pinHash) {
+        insertRow.pin_hash = admin.pinHash;
+      }
+      let { error: partErr } = await this.client.from('participants').insert(insertRow);
+      if (partErr && (partErr.code === '42703' || partErr.code === 'PGRST204') && 'pin_hash' in insertRow) {
+        this.writeFallbackPins(room.code, room.participants);
+        delete insertRow.pin_hash;
+        const retry = await this.client.from('participants').insert(insertRow);
+        partErr = retry.error;
+      }
       if (partErr) throw mapSupabaseError(partErr, 'No se pudo registrar al administrador.');
     }
   }
@@ -542,22 +593,29 @@ class SupabaseAdapter implements PersistenceAdapter {
     }
 
     if (room.participants.length > 0) {
-      const upsertRows = room.participants.map((p) => ({
-        id: p.id,
-        room_code: room.code,
-        name: p.name,
-        normalized_name: p.normalizedName,
-        color: p.color,
-        is_admin: p.isAdmin,
-        is_participating: p.isParticipating,
-        is_ready: p.isReady,
-        wish_mode: p.wishMode,
-        wishes: p.wishes,
-        surprise_note: p.surpriseNote,
-        token_hash: p.tokenHash,
-        joined_at: p.joinedAt,
-      }));
-      const { error: upErr } = await this.client.from('participants').upsert(upsertRows);
+      const buildRows = (includePin: boolean) =>
+        room.participants.map((p) => ({
+          id: p.id,
+          room_code: room.code,
+          name: p.name,
+          normalized_name: p.normalizedName,
+          color: p.color,
+          is_admin: p.isAdmin,
+          is_participating: p.isParticipating,
+          is_ready: p.isReady,
+          wish_mode: p.wishMode,
+          wishes: p.wishes,
+          surprise_note: p.surpriseNote,
+          token_hash: p.tokenHash,
+          ...(includePin && p.pinHash ? { pin_hash: p.pinHash } : {}),
+          joined_at: p.joinedAt,
+        }));
+      let { error: upErr } = await this.client.from('participants').upsert(buildRows(true));
+      if (upErr && (upErr.code === '42703' || upErr.code === 'PGRST204')) {
+        this.writeFallbackPins(room.code, room.participants);
+        const retry = await this.client.from('participants').upsert(buildRows(false));
+        upErr = retry.error;
+      }
       if (upErr) throw mapSupabaseError(upErr, 'No se pudieron guardar los participantes.');
     }
 
@@ -654,6 +712,13 @@ class SupabaseAdapter implements PersistenceAdapter {
         if (upper in current) {
           delete current[upper];
           fs.writeFileSync(this.ornamentFallbackPath, JSON.stringify(current, null, 2), 'utf-8');
+        }
+      }
+      if (fs.existsSync(this.pinsFallbackPath)) {
+        const current = JSON.parse(fs.readFileSync(this.pinsFallbackPath, 'utf-8')) as Record<string, Record<string, string>>;
+        if (upper in current) {
+          delete current[upper];
+          fs.writeFileSync(this.pinsFallbackPath, JSON.stringify(current, null, 2), 'utf-8');
         }
       }
     } catch {
@@ -758,18 +823,29 @@ export class RoomStore {
     return toPublicRoom(resolved);
   }
 
+  private sanitizeOptionalPin(rawPin?: string): string | null {
+    const clean = (rawPin || '').trim();
+    if (!clean) return null;
+    if (clean.length < 4 || clean.length > 24) {
+      throw new AppError(400, 'El PIN de recuperación debe tener entre 4 y 24 caracteres.');
+    }
+    return clean;
+  }
+
   async createRoom(input: {
     name: string;
     eventDate: string;
     budget?: string;
     adminName: string;
     adminParticipates: boolean;
+    pin?: string;
   }): Promise<{ room: PublicRoom; token: string; participantId: string }> {
     const name = (input.name || '').trim();
     const eventDate = (input.eventDate || '').trim();
     const budget = (input.budget || '').trim().slice(0, 60);
     const adminName = (input.adminName || '').trim().replace(/\s+/g, ' ');
     const adminParticipates = Boolean(input.adminParticipates);
+    const cleanPin = this.sanitizeOptionalPin(input.pin);
 
     if (name.length < 2 || name.length > 80) {
       throw new AppError(400, 'Escribe un nombre de evento entre 2 y 80 caracteres.');
@@ -816,6 +892,7 @@ export class RoomStore {
           wishes: [],
           surpriseNote: '',
           tokenHash: hashToken(token),
+          pinHash: cleanPin ? hashRoomPin(code, cleanPin) : null,
           joinedAt: now,
         },
       ],
@@ -834,12 +911,14 @@ export class RoomStore {
 
   async joinRoom(
     code: string,
-    participantName: string
+    participantName: string,
+    pin?: string
   ): Promise<{ room: PublicRoom; participant: PublicParticipant; token: string }> {
     const cleanName = (participantName || '').trim().replace(/\s+/g, ' ');
     if (cleanName.length < 2 || cleanName.length > 40) {
       throw new AppError(400, 'Escribe tu nombre (entre 2 y 40 caracteres).');
     }
+    const cleanPin = this.sanitizeOptionalPin(pin);
     const normalized = normalizeParticipantName(cleanName);
     const token = generateToken();
     let createdParticipant!: StoredParticipant;
@@ -860,7 +939,7 @@ export class RoomStore {
         );
         throw new AppError(
           409,
-          `Ya hay alguien llamado "${duplicate.name}" en esta sala. Elige otro nombre o una sugerencia.`,
+          `Ya hay alguien llamado "${duplicate.name}" en esta sala. Si ya habías entrado antes, usa la pestaña "Recuperar"; si eres otra persona, elige una sugerencia.`,
           'DUPLICATE_NAME',
           { suggestions }
         );
@@ -878,6 +957,7 @@ export class RoomStore {
         wishes: [],
         surpriseNote: '',
         tokenHash: hashToken(token),
+        pinHash: cleanPin ? hashRoomPin(room.code, cleanPin) : null,
         joinedAt: new Date().toISOString(),
       };
       room.participants.push(createdParticipant);
@@ -888,6 +968,100 @@ export class RoomStore {
       room: toPublicRoom(updated),
       participant: toPublicParticipant(createdParticipant),
       token,
+    };
+  }
+
+  async recoverSession(
+    code: string,
+    payload: { key?: string; name?: string; pin?: string }
+  ): Promise<{ room: PublicRoom; participantId: string; token: string }> {
+    const cleanKey = (payload.key || '').trim();
+    const cleanName = (payload.name || '').trim();
+    const cleanPin = (payload.pin || '').trim();
+
+    if (cleanKey) {
+      const rawRoom = await this.adapter.getRoom(code);
+      if (!rawRoom) {
+        throw new AppError(404, 'No encontramos ninguna sala con ese código.');
+      }
+      const room = await this.ensureClosedIfDue(rawRoom);
+      const keyHash = hashToken(cleanKey);
+      const matched = room.participants.find((p) => constantTimeMatch(p.tokenHash, keyHash));
+      if (!matched) {
+        throw new AppError(
+          401,
+          'Esa llave de acceso no coincide con ningún participante de esta sala. Pídele un enlace nuevo al administrador.'
+        );
+      }
+      return {
+        room: toPublicRoom(room),
+        participantId: matched.id,
+        token: cleanKey,
+      };
+    }
+
+    if (!cleanName || !cleanPin) {
+      throw new AppError(400, 'Ingresa tu llave personal, o escribe tu nombre junto con tu PIN de recuperación.');
+    }
+
+    const normalized = normalizeParticipantName(cleanName);
+    let recoveredParticipantId = '';
+    const freshToken = generateToken();
+
+    const updated = await this.mutateRoom(code, (room) => {
+      const target = room.participants.find((p) => p.normalizedName === normalized);
+      if (!target) {
+        throw new AppError(404, `No encontramos a "${cleanName}" en la sala ${room.code}.`);
+      }
+      if (!target.pinHash) {
+        throw new AppError(
+          403,
+          `El participante "${target.name}" no configuró PIN al entrar. Pídele al administrador que genere tu enlace de acceso personal.`
+        );
+      }
+      const expectedPinHash = hashRoomPin(room.code, cleanPin);
+      if (!constantTimeMatch(target.pinHash, expectedPinHash)) {
+        throw new AppError(401, 'El PIN de recuperación no es correcto.');
+      }
+      target.tokenHash = hashToken(freshToken);
+      recoveredParticipantId = target.id;
+      return room;
+    });
+
+    const resolved = await this.ensureClosedIfDue(updated);
+    return {
+      room: toPublicRoom(resolved),
+      participantId: recoveredParticipantId,
+      token: freshToken,
+    };
+  }
+
+  async issueRecoveryToken(
+    code: string,
+    bearerToken: string | null | undefined,
+    participantId: string
+  ): Promise<{ participantId: string; participantName: string; token: string }> {
+    const newToken = generateToken();
+    let targetName = '';
+
+    await this.mutateRoom(code, (room) => {
+      const actor = this.authenticate(room, bearerToken);
+      if (!actor.isAdmin) {
+        throw new AppError(403, 'Solo el administrador puede generar enlaces de recuperación.');
+      }
+      const target = room.participants.find((p) => p.id === participantId);
+      if (!target) {
+        throw new AppError(404, 'Participante no encontrado en esta sala.');
+      }
+      target.tokenHash = hashToken(newToken);
+      targetName = target.name;
+      return room;
+    });
+
+    return {
+      participantId,
+      participantName: targetName,
+      token: newToken,
     };
   }
 

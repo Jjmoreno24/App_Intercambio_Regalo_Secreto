@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { AlertTriangle, Check, Copy, Lock, QrCode, Share2, ShieldAlert, Shuffle, Trash2, UserMinus, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, KeyRound, Lock, QrCode, Share2, ShieldAlert, Shuffle, Trash2, UserMinus, X } from 'lucide-react';
 import { formatClosureDateLabel } from '../shared/logic';
 import type { ExclusionPair, PublicRoom } from '../shared/types';
 import { WiltedSnowflakeError } from './FestiveStatusArt';
@@ -11,6 +11,7 @@ interface AdminControlsPanelProps {
   onAddExclusion: (aId: string, bId: string) => Promise<void>;
   onRemoveExclusion: (id: string) => Promise<void>;
   onRemoveParticipant: (participantId: string) => Promise<void>;
+  onIssueRecoveryLink: (participantId: string) => Promise<{ participantName: string; token: string }>;
   onStartDraw: () => Promise<void>;
   onDeleteRoom: () => Promise<void>;
   onCopySuccess: () => void;
@@ -22,6 +23,7 @@ export default function AdminControlsPanel({
   onAddExclusion,
   onRemoveExclusion,
   onRemoveParticipant,
+  onIssueRecoveryLink,
   onStartDraw,
   onDeleteRoom,
   onCopySuccess,
@@ -36,6 +38,8 @@ export default function AdminControlsPanel({
   const [busyDraw, setBusyDraw] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [busyDelete, setBusyDelete] = useState(false);
+  const [issuingForId, setIssuingForId] = useState<string | null>(null);
+  const [recoveryPreview, setRecoveryPreview] = useState<{ name: string; url: string; copied: boolean } | null>(null);
 
   const participating = room.participants.filter((p) => p.isParticipating);
   const inviteUrl =
@@ -110,6 +114,27 @@ export default function AdminControlsPanel({
       setConfirmDeleteOpen(false);
     } finally {
       setBusyDelete(false);
+    }
+  };
+
+  const handleGenerateParticipantLink = async (participantId: string) => {
+    setAdminErr('');
+    setIssuingForId(participantId);
+    try {
+      const res = await onIssueRecoveryLink(participantId);
+      const url = `${window.location.origin}/?sala=${encodeURIComponent(room.code)}#llave=${encodeURIComponent(res.token)}`;
+      let copiedOk = false;
+      try {
+        await navigator.clipboard.writeText(url);
+        copiedOk = true;
+      } catch {
+        copiedOk = false;
+      }
+      setRecoveryPreview({ name: res.participantName, url, copied: copiedOk });
+    } catch (err) {
+      setAdminErr(err instanceof Error ? err.message : 'No se pudo generar el enlace de acceso.');
+    } finally {
+      setIssuingForId(null);
     }
   };
 
@@ -233,24 +258,94 @@ export default function AdminControlsPanel({
         </div>
       )}
 
-      {/* Acción de retiro rápido para administrador antes del sorteo */}
-      {room.status === 'waiting' && room.participants.some((p) => !p.isAdmin) && (
-        <div className="rounded-xl border border-[#F8F5EE]/12 bg-[#060B18]/45 p-3 space-y-2">
-          <p className="text-xs font-medium text-[#F8F5EE]/75">Administrar participantes</p>
-          <div className="flex flex-wrap gap-1.5">
+      {/* Administración y enlaces de recuperación para participantes */}
+      {room.participants.some((p) => !p.isAdmin) && (
+        <div className="rounded-xl border border-[#F8F5EE]/12 bg-[#060B18]/45 p-3 space-y-2.5">
+          <div className="space-y-0.5">
+            <p className="text-xs font-medium text-[#F8F5EE]/85">Recuperación y participantes</p>
+            <p className="text-[11px] text-[#F8F5EE]/60">
+              Si alguien perdió su sesión, envíale un enlace personal para que vuelva a entrar sin ver su amigo secreto.
+            </p>
+          </div>
+
+          {recoveryPreview && (
+            <div className="rounded-xl border border-[#E5B84B]/45 bg-[#091124]/90 p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-[#F6D98A]">
+                  Enlace privado para {recoveryPreview.name}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRecoveryPreview(null)}
+                  aria-label="Cerrar enlace generado"
+                  className="text-[#F8F5EE]/60 hover:text-[#F8F5EE]"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              <input
+                type="text"
+                readOnly
+                value={recoveryPreview.url}
+                onFocus={(e) => e.currentTarget.select()}
+                aria-label={`Enlace personal de ${recoveryPreview.name}`}
+                className="w-full rounded-lg border border-[#F8F5EE]/15 bg-[#060B18] px-2.5 py-1.5 font-mono-code text-[11px] text-[#F8F5EE]/90"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[#F8F5EE]/65">
+                  {recoveryPreview.copied ? 'Copiado al portapapeles. Compártelo solo con esa persona.' : 'Copia y envíaselo solo a esa persona.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard
+                      .writeText(recoveryPreview.url)
+                      .then(() => setRecoveryPreview((prev) => (prev ? { ...prev, copied: true } : prev)))
+                      .catch(() => {});
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#E5B84B] px-2.5 py-1 text-[11px] font-semibold text-[#091124]"
+                >
+                  <Copy className="h-3 w-3" aria-hidden="true" />
+                  <span>Copiar</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
             {room.participants
               .filter((p) => !p.isAdmin)
               .map((p) => (
-                <button
+                <div
                   key={p.id}
-                  type="button"
-                  onClick={() => void onRemoveParticipant(p.id)}
-                  aria-label={`Retirar a ${p.name} de la sala`}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#C92A37]/35 bg-[#C92A37]/12 px-2.5 py-1 text-xs text-[#F8F5EE]/85 transition-colors hover:bg-[#C92A37]/30"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#F8F5EE]/10 bg-[#091124]/65 px-2.5 py-1.5"
                 >
-                  <UserMinus className="h-3 w-3" aria-hidden="true" />
-                  <span>Retirar a {p.name}</span>
-                </button>
+                  <span className="text-xs font-medium text-[#F8F5EE] truncate">{p.name}</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={issuingForId === p.id}
+                      onClick={() => void handleGenerateParticipantLink(p.id)}
+                      aria-label={`Generar enlace de acceso para ${p.name}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E5B84B]/40 bg-[#E5B84B]/12 px-2 py-1 text-[11px] font-medium text-[#F6D98A] transition-colors hover:bg-[#E5B84B]/25 disabled:opacity-50"
+                    >
+                      <KeyRound className="h-3 w-3" aria-hidden="true" />
+                      <span>{issuingForId === p.id ? 'Generando…' : 'Enlace de acceso'}</span>
+                    </button>
+
+                    {room.status === 'waiting' && (
+                      <button
+                        type="button"
+                        onClick={() => void onRemoveParticipant(p.id)}
+                        aria-label={`Retirar a ${p.name} de la sala`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#C92A37]/35 bg-[#C92A37]/12 px-2 py-1 text-[11px] text-[#F8F5EE]/85 transition-colors hover:bg-[#C92A37]/30"
+                      >
+                        <UserMinus className="h-3 w-3" aria-hidden="true" />
+                        <span>Retirar</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
               ))}
           </div>
         </div>

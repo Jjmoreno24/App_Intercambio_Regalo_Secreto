@@ -160,3 +160,55 @@ test('RoomStore auto-closes rooms the day after eventDate while preserving assig
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('RoomStore supports session recovery via PIN, recovery key, and admin-issued participant link', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'regalo-recover-test-'));
+  const prevCwd = process.cwd();
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.chdir(tmpDir);
+
+  try {
+    const store = new RoomStore();
+    const created = await store.createRoom({
+      name: 'Recuperación',
+      eventDate: '2026-12-24',
+      adminName: 'Sofía',
+      adminParticipates: true,
+      pin: '2026',
+    });
+
+    const guest = await store.joinRoom(created.room.code, 'Mateo');
+
+    // Recuperar admin con nombre + PIN
+    const pinRecovered = await store.recoverSession(created.room.code, {
+      name: 'sofia',
+      pin: '2026',
+    });
+    assert.equal(pinRecovered.participantId, created.participantId);
+    const adminMe = await store.getMe(created.room.code, pinRecovered.token);
+    assert.equal(adminMe.me.participant.isAdmin, true);
+
+    // PIN incorrecto falla con 401
+    await assert.rejects(
+      () => store.recoverSession(created.room.code, { name: 'Sofía', pin: '9999' }),
+      (err: { status?: number }) => err?.status === 401
+    );
+
+    // Admin genera enlace de recuperación para Mateo (sin PIN)
+    const issued = await store.issueRecoveryToken(created.room.code, pinRecovered.token, guest.participant.id);
+    assert.equal(issued.participantName, 'Mateo');
+    const keyRecovered = await store.recoverSession(created.room.code, { key: issued.token });
+    assert.equal(keyRecovered.participantId, guest.participant.id);
+    const guestMe = await store.getMe(created.room.code, keyRecovered.token);
+    assert.equal(guestMe.me.participant.name, 'Mateo');
+  } finally {
+    process.chdir(prevCwd);
+    if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
+    if (prevKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

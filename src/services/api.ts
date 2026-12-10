@@ -92,20 +92,46 @@ async function apiFetch<T>(url: string, options: RequestInit = {}, token?: strin
   }
 
   const res = await fetch(url, { ...options, headers });
-  const data = (await res.json().catch(() => ({}))) as {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text().catch(() => '');
+  let data: {
     error?: string;
     code?: string;
     suggestions?: string[];
     fields?: Record<string, string>;
-  };
+  } = {};
+
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as typeof data;
+    } catch {
+      data = {};
+    }
+  }
 
   if (!res.ok) {
+    let fallbackMessage = `No se pudo completar la operación (HTTP ${res.status}).`;
+    if (res.status === 404 && !contentType.includes('application/json')) {
+      fallbackMessage =
+        'Esta versión publicada aún no tiene la ruta de recuperación actualizada. Abre la vista previa reciente (Development URL) o vuelve a publicar la app.';
+    } else if (res.status === 401 || res.status === 403) {
+      fallbackMessage = 'Tu sesión con el navegador expiró o requiere recargar la página (HTTP ' + res.status + ').';
+    } else if (res.status >= 500) {
+      fallbackMessage = `El servidor está reiniciando o tuvo un fallo temporal (HTTP ${res.status}). Recarga en unos segundos.`;
+    }
     throw new ApiClientError(
       res.status,
-      data.error || 'No se pudo completar la operación.',
+      data.error || fallbackMessage,
       data.code,
       data.suggestions,
       data.fields
+    );
+  }
+
+  if (!contentType.includes('application/json') && !rawText.trim().startsWith('{')) {
+    throw new ApiClientError(
+      res.status || 502,
+      'El servidor devolvió una respuesta inesperada. Recarga la página e intenta nuevamente.'
     );
   }
 
@@ -118,6 +144,7 @@ export function createRoom(input: {
   budget: string;
   adminName: string;
   adminParticipates: boolean;
+  pin?: string;
 }) {
   return apiFetch<{ room: PublicRoom; token: string; participantId: string }>('/api/rooms', {
     method: 'POST',
@@ -129,13 +156,36 @@ export function getPublicRoom(code: string) {
   return apiFetch<{ room: PublicRoom }>(`/api/rooms/${encodeURIComponent(code)}`);
 }
 
-export function joinRoom(code: string, name: string) {
+export function joinRoom(code: string, name: string, pin?: string) {
   return apiFetch<{ room: PublicRoom; token: string; participantId: string }>(
     `/api/rooms/${encodeURIComponent(code)}/join`,
     {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, ...(pin ? { pin } : {}) }),
     }
+  );
+}
+
+export function recoverRoomSession(
+  code: string,
+  payload: { key?: string; name?: string; pin?: string }
+) {
+  return apiFetch<{ room: PublicRoom; token: string; participantId: string }>(
+    `/api/rooms/${encodeURIComponent(code)}/recover`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function issueParticipantRecoveryLink(code: string, token: string, participantId: string) {
+  return apiFetch<{ participantId: string; participantName: string; token: string }>(
+    `/api/rooms/${encodeURIComponent(code)}/participants/${encodeURIComponent(participantId)}/recovery-link`,
+    {
+      method: 'POST',
+    },
+    token
   );
 }
 

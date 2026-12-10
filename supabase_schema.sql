@@ -28,6 +28,7 @@ create table if not exists public.participants (
   wishes jsonb not null default '[]'::jsonb,
   surprise_note text not null default '',
   token_hash text not null,
+  pin_hash text,
   joined_at timestamptz not null default now(),
   unique (room_code, normalized_name)
 );
@@ -72,6 +73,7 @@ alter table public.tree_ornaments drop constraint if exists tree_ornaments_room_
 alter table public.rooms add column if not exists closed_at timestamptz;
 alter table public.rooms drop constraint if exists rooms_status_check;
 alter table public.rooms add constraint rooms_status_check check (status in ('waiting', 'drawn', 'closed'));
+alter table public.participants add column if not exists pin_hash text;
 
 -- Activar RLS sin políticas públicas: bloquea cualquier consulta anon/authenticated directa desde el navegador
 alter table public.rooms enable row level security;

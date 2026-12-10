@@ -134,7 +134,7 @@ async function bootstrap() {
 
   app.post('/api/rooms/:code/join', async (req, res, next) => {
     try {
-      const result = await store.joinRoom(req.params.code, req.body?.name);
+      const result = await store.joinRoom(req.params.code, req.body?.name, req.body?.pin);
       broadcastToRoom(result.room.code, {
         type: 'participant:joined',
         room: result.room,
@@ -145,6 +145,15 @@ async function bootstrap() {
         token: result.token,
         participantId: result.participant.id,
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/rooms/:code/recover', async (req, res, next) => {
+    try {
+      const result = await store.recoverSession(req.params.code, req.body || {});
+      res.json(result);
     } catch (err) {
       next(err);
     }
@@ -194,6 +203,19 @@ async function bootstrap() {
         req.params.code,
         extractBearer(req),
         req.params.exclusionId
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/rooms/:code/participants/:participantId/recovery-link', async (req, res, next) => {
+    try {
+      const result = await store.issueRecoveryToken(
+        req.params.code,
+        extractBearer(req),
+        req.params.participantId
       );
       res.json(result);
     } catch (err) {

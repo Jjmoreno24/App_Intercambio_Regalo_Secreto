@@ -52,6 +52,30 @@ export function extractRoomCode(rawInput: string): string | null {
   return sanitizeCode(trimmed);
 }
 
+/**
+ * Extrae código de sala y posible llave personal (#llave= o #token=) de un enlace pegado.
+ */
+export function extractRecoveryFromInput(rawInput: string): { code: string | null; key: string | null } {
+  const trimmed = rawInput.trim();
+  const code = extractRoomCode(trimmed);
+  let key: string | null = null;
+
+  if (trimmed.includes('#')) {
+    try {
+      const candidate = trimmed.includes('://') ? trimmed : `https://ejemplo.local/${trimmed.replace(/^\/+/, '')}`;
+      const url = new URL(candidate);
+      const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+      const foundKey = (hashParams.get('llave') || hashParams.get('token') || '').trim();
+      if (foundKey) key = foundKey;
+    } catch {
+      const match = /#(?:llave|token)=([^&\s]+)/i.exec(trimmed);
+      if (match?.[1]) key = decodeURIComponent(match[1].trim());
+    }
+  }
+
+  return { code, key };
+}
+
 function sanitizeCode(value: string): string | null {
   const cleaned = value.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
   if (cleaned.length < 4 || cleaned.length > 24) {

@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Gift, KeyRound, Sparkles, UserPlus } from 'lucide-react';
-import { extractRoomCode } from '../shared/logic';
-import { ApiClientError, createRoom, joinRoom } from '../services/api';
+import { Gift, KeyRound, LockKeyhole, RotateCcw, Sparkles, UserPlus } from 'lucide-react';
+import { extractRecoveryFromInput, extractRoomCode } from '../shared/logic';
+import { ApiClientError, createRoom, joinRoom, recoverRoomSession } from '../services/api';
 import type { PublicRoom } from '../shared/types';
 import { christmasAudio } from '../audio/christmasAudio';
 import { WiltedSnowflakeError } from './FestiveStatusArt';
@@ -12,7 +12,7 @@ interface LandingPanelProps {
 }
 
 export default function LandingPanel({ initialRoomInput = '', onSuccess }: LandingPanelProps) {
-  const [tab, setTab] = useState<'create' | 'join'>(initialRoomInput ? 'join' : 'create');
+  const [tab, setTab] = useState<'create' | 'join' | 'recover'>(initialRoomInput ? 'join' : 'create');
 
   // Campos de crear sala
   const [eventName, setEventName] = useState('');
@@ -25,11 +25,20 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
   const [budget, setBudget] = useState('');
   const [adminName, setAdminName] = useState('');
   const [adminParticipates, setAdminParticipates] = useState(true);
+  const [createPin, setCreatePin] = useState('');
 
   // Campos de unirse a sala
   const [roomInput, setRoomInput] = useState(initialRoomInput);
   const [joinName, setJoinName] = useState('');
+  const [joinPin, setJoinPin] = useState('');
   const [suggestions, setSuggestions] = useState<string[]>([]);
+
+  // Campos de recuperar sesión existente
+  const [recoverMode, setRecoverMode] = useState<'pin' | 'key'>('pin');
+  const [recoverRoomInput, setRecoverRoomInput] = useState(initialRoomInput);
+  const [recoverName, setRecoverName] = useState('');
+  const [recoverPin, setRecoverPin] = useState('');
+  const [recoverKey, setRecoverKey] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -38,6 +47,7 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
   useEffect(() => {
     if (initialRoomInput) {
       setRoomInput(initialRoomInput);
+      setRecoverRoomInput(initialRoomInput);
       setTab('join');
     }
   }, [initialRoomInput]);
@@ -67,6 +77,10 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
       triggerError('Escribe tu nombre para identificarte en la sala.');
       return;
     }
+    if (createPin.trim() && createPin.trim().length < 4) {
+      triggerError('Si eliges un PIN de recuperación, usa al menos 4 caracteres.');
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -76,6 +90,7 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
         budget: budget.trim(),
         adminName: adminName.trim(),
         adminParticipates,
+        ...(createPin.trim() ? { pin: createPin.trim() } : {}),
       });
       christmasAudio.playJoinChime();
       onSuccess(res.room, res.token, res.participantId, true);
@@ -96,7 +111,23 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
     setErrorMsg('');
     setSuggestions([]);
 
-    const parsedCode = extractRoomCode(roomInput);
+    // Si pegaron un enlace personal con #llave=, recuperamos la sesión automáticamente
+    const extracted = extractRecoveryFromInput(roomInput);
+    if (extracted.code && extracted.key) {
+      setSubmitting(true);
+      try {
+        const res = await recoverRoomSession(extracted.code, { key: extracted.key });
+        christmasAudio.playJoinChime();
+        onSuccess(res.room, res.token, res.participantId, false);
+        return;
+      } catch (err) {
+        triggerError(err instanceof ApiClientError ? err.message : 'No pudimos restaurar tu enlace de acceso.');
+        setSubmitting(false);
+        return;
+      }
+    }
+
+    const parsedCode = extracted.code;
     if (!parsedCode) {
       triggerError('Pega el enlace completo o escribe un código de sala válido (ej. NOEL-4K8P).');
       return;
@@ -105,10 +136,14 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
       triggerError('Escribe tu nombre para unirte al intercambio.');
       return;
     }
+    if (joinPin.trim() && joinPin.trim().length < 4) {
+      triggerError('Si eliges un PIN de recuperación, usa al menos 4 caracteres.');
+      return;
+    }
 
     setSubmitting(true);
     try {
-      const res = await joinRoom(parsedCode, joinName.trim());
+      const res = await joinRoom(parsedCode, joinName.trim(), joinPin.trim() || undefined);
       christmasAudio.playJoinChime();
       onSuccess(res.room, res.token, res.participantId, false);
     } catch (err) {
@@ -122,12 +157,66 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
     }
   };
 
+  const handleRecoverSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    christmasAudio.unlockAndStart();
+    setErrorMsg('');
+    setSuggestions([]);
+
+    const extracted = extractRecoveryFromInput(recoverRoomInput);
+    const keyFromField = recoverKey.trim();
+    const extractedFromKeyField = !extracted.code && keyFromField ? extractRecoveryFromInput(keyFromField) : null;
+    const targetCode = extracted.code || extractedFromKeyField?.code || extractRoomCode(recoverRoomInput);
+    const resolvedKey = extracted.key || extractedFromKeyField?.key || keyFromField;
+
+    if (!targetCode) {
+      triggerError('Pega tu enlace de acceso o escribe el código de la sala (ej. NOEL-4K8P).');
+      return;
+    }
+
+    if (recoverMode === 'key' && !resolvedKey) {
+      triggerError('Pega tu enlace personal (#llave=...) o escribe tu llave de acceso.');
+      return;
+    }
+
+    if (recoverMode === 'pin') {
+      if (recoverName.trim().length < 2) {
+        triggerError('Escribe el nombre exacto con el que entraste a esa sala.');
+        return;
+      }
+      if (!recoverPin.trim()) {
+        triggerError('Escribe el PIN de recuperación que registraste al entrar.');
+        return;
+      }
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await recoverRoomSession(
+        targetCode,
+        recoverMode === 'key'
+          ? { key: resolvedKey }
+          : { name: recoverName.trim(), pin: recoverPin.trim() }
+      );
+      christmasAudio.playJoinChime();
+      onSuccess(res.room, res.token, res.participantId, false);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        triggerError(err.message);
+      } else {
+        triggerError('No pudimos recuperar tu sesión en esa sala.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <section
       aria-label="Inicio de Regalo Secreto"
-      className="glass-panel glass-noise w-full max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-7 text-[#F8F5EE] transition-transform duration-300"
+      className="glass-panel glass-noise w-full max-w-md max-h-[82vh] overflow-y-auto rounded-t-3xl sm:rounded-2xl p-5 sm:p-7 text-[#F8F5EE] transition-transform duration-300"
     >
-      <div className="mb-5 space-y-1.5">
+      <div className="mb-4 space-y-1.5">
         <p className="text-xs font-medium tracking-wider text-[#F6D98A]">
           Intercambio de amigo secreto
         </p>
@@ -135,7 +224,7 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
           Organiza un sorteo mágico y 100% secreto
         </h1>
         <p className="text-sm text-[#F8F5EE]/75">
-          Crea una sala en segundos o entra con el código que te compartieron.
+          Crea una sala, entra con un código o recupera tu acceso si cambiaste de dispositivo.
         </p>
       </div>
 
@@ -143,7 +232,7 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
       <div
         role="tablist"
         aria-label="Elegir acción"
-        className="mb-5 grid grid-cols-2 gap-1.5 rounded-xl border border-[#E5B84B]/20 bg-[#060B18]/65 p-1"
+        className="mb-4 grid grid-cols-3 gap-1 rounded-xl border border-[#E5B84B]/20 bg-[#060B18]/65 p-1"
       >
         <button
           type="button"
@@ -154,13 +243,13 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
             setErrorMsg('');
             setSuggestions([]);
           }}
-          className={`flex items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-medium transition-all duration-200 whitespace-nowrap ${
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-2.5 text-xs sm:text-sm font-medium transition-all duration-200 whitespace-nowrap ${
             tab === 'create'
               ? 'bg-[#E5B84B] text-[#091124] shadow-sm'
               : 'text-[#F8F5EE]/80 hover:text-[#F8F5EE]'
           }`}
         >
-          <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>Crear sala</span>
         </button>
         <button
@@ -172,14 +261,32 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
             setErrorMsg('');
             setSuggestions([]);
           }}
-          className={`flex items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-medium transition-all duration-200 whitespace-nowrap ${
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-2.5 text-xs sm:text-sm font-medium transition-all duration-200 whitespace-nowrap ${
             tab === 'join'
               ? 'bg-[#E5B84B] text-[#091124] shadow-sm'
               : 'text-[#F8F5EE]/80 hover:text-[#F8F5EE]'
           }`}
         >
-          <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>Unirme</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'recover'}
+          onClick={() => {
+            setTab('recover');
+            setErrorMsg('');
+            setSuggestions([]);
+          }}
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-2.5 text-xs sm:text-sm font-medium transition-all duration-200 whitespace-nowrap ${
+            tab === 'recover'
+              ? 'bg-[#E5B84B] text-[#091124] shadow-sm'
+              : 'text-[#F8F5EE]/80 hover:text-[#F8F5EE]'
+          }`}
+        >
+          <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>Recuperar</span>
         </button>
       </div>
 
@@ -209,7 +316,7 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
       )}
 
       {tab === 'create' ? (
-        <form onSubmit={handleCreateSubmit} className="space-y-3.5" noValidate>
+        <form onSubmit={handleCreateSubmit} className="space-y-3" noValidate>
           <div>
             <label htmlFor="event-name" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
               Nombre del evento
@@ -255,19 +362,36 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
             </div>
           </div>
 
-          <div>
-            <label htmlFor="admin-name" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
-              Tu nombre (administrador)
-            </label>
-            <input
-              id="admin-name"
-              type="text"
-              required
-              value={adminName}
-              onChange={(e) => setAdminName(e.target.value)}
-              placeholder="Ej. Sofía"
-              className="w-full rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/75 px-3.5 py-2.5 text-sm text-[#F8F5EE] placeholder-[#F8F5EE]/40 focus:border-[#E5B84B] focus:outline-none"
-            />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="admin-name" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
+                Tu nombre (administrador)
+              </label>
+              <input
+                id="admin-name"
+                type="text"
+                required
+                value={adminName}
+                onChange={(e) => setAdminName(e.target.value)}
+                placeholder="Ej. Sofía"
+                className="w-full rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/75 px-3.5 py-2.5 text-sm text-[#F8F5EE] placeholder-[#F8F5EE]/40 focus:border-[#E5B84B] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="create-pin-input" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
+                PIN personal (opcional)
+              </label>
+              <input
+                id="create-pin-input"
+                type="password"
+                autoComplete="new-password"
+                value={createPin}
+                onChange={(e) => setCreatePin(e.target.value)}
+                placeholder="Ej. 2026 (para recuperar)"
+                className="w-full rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/75 px-3.5 py-2.5 text-sm text-[#F8F5EE] placeholder-[#F8F5EE]/40 focus:border-[#E5B84B] focus:outline-none"
+              />
+            </div>
           </div>
 
           <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-[#F8F5EE]/12 bg-[#060B18]/45 px-3.5 py-2.5 text-sm text-[#F8F5EE]/90">
@@ -289,8 +413,8 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
             <span>{submitting ? 'Creando sala…' : 'Crear sala navideña'}</span>
           </button>
         </form>
-      ) : (
-        <form onSubmit={handleJoinSubmit} className="space-y-3.5" noValidate>
+      ) : tab === 'join' ? (
+        <form onSubmit={handleJoinSubmit} className="space-y-3" noValidate>
           <div>
             <label htmlFor="room-code-input" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
               Código o enlace de la sala
@@ -321,6 +445,21 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
             />
           </div>
 
+          <div>
+            <label htmlFor="join-pin-input" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
+              PIN personal de recuperación (opcional)
+            </label>
+            <input
+              id="join-pin-input"
+              type="password"
+              autoComplete="new-password"
+              value={joinPin}
+              onChange={(e) => setJoinPin(e.target.value)}
+              placeholder="Mín. 4 caracteres para volver desde otro celular"
+              className="w-full rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/75 px-3.5 py-2.5 text-sm text-[#F8F5EE] placeholder-[#F8F5EE]/40 focus:border-[#E5B84B] focus:outline-none"
+            />
+          </div>
+
           <button
             type="submit"
             disabled={submitting}
@@ -328,6 +467,114 @@ export default function LandingPanel({ initialRoomInput = '', onSuccess }: Landi
           >
             <UserPlus className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{submitting ? 'Entrando…' : 'Entrar a la sala'}</span>
+          </button>
+        </form>
+      ) : (
+        <form onSubmit={handleRecoverSubmit} className="space-y-3" noValidate>
+          <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-[#F8F5EE]/15 bg-[#060B18]/55 p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setRecoverMode('pin');
+                setErrorMsg('');
+              }}
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                recoverMode === 'pin'
+                  ? 'bg-[#E5B84B]/20 text-[#F6D98A]'
+                  : 'text-[#F8F5EE]/70 hover:text-[#F8F5EE]'
+              }`}
+            >
+              Con nombre y PIN
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRecoverMode('key');
+                setErrorMsg('');
+              }}
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                recoverMode === 'key'
+                  ? 'bg-[#E5B84B]/20 text-[#F6D98A]'
+                  : 'text-[#F8F5EE]/70 hover:text-[#F8F5EE]'
+              }`}
+            >
+              Con llave o enlace
+            </button>
+          </div>
+
+          <div>
+            <label htmlFor="recover-room-input" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
+              {recoverMode === 'key' ? 'Enlace personal o código de sala' : 'Código o enlace de la sala'}
+            </label>
+            <input
+              id="recover-room-input"
+              type="text"
+              required
+              value={recoverRoomInput}
+              onChange={(e) => setRecoverRoomInput(e.target.value)}
+              placeholder={
+                recoverMode === 'key'
+                  ? 'Pega tu enlace con #llave=... o el código (NOEL-4K8P)'
+                  : 'Ej. NOEL-4K8P'
+              }
+              className="w-full rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/75 px-3.5 py-2.5 text-sm text-[#F8F5EE] placeholder-[#F8F5EE]/40 focus:border-[#E5B84B] focus:outline-none"
+            />
+          </div>
+
+          {recoverMode === 'pin' ? (
+            <>
+              <div>
+                <label htmlFor="recover-name-input" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
+                  Tu nombre en la sala
+                </label>
+                <input
+                  id="recover-name-input"
+                  type="text"
+                  required
+                  value={recoverName}
+                  onChange={(e) => setRecoverName(e.target.value)}
+                  placeholder="Ej. Sofía"
+                  className="w-full rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/75 px-3.5 py-2.5 text-sm text-[#F8F5EE] placeholder-[#F8F5EE]/40 focus:border-[#E5B84B] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="recover-pin-input" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
+                  Tu PIN personal
+                </label>
+                <input
+                  id="recover-pin-input"
+                  type="password"
+                  required
+                  value={recoverPin}
+                  onChange={(e) => setRecoverPin(e.target.value)}
+                  placeholder="El PIN que elegiste al entrar"
+                  className="w-full rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/75 px-3.5 py-2.5 text-sm text-[#F8F5EE] placeholder-[#F8F5EE]/40 focus:border-[#E5B84B] focus:outline-none"
+                />
+              </div>
+            </>
+          ) : (
+            <div>
+              <label htmlFor="recover-key-input" className="mb-1 block text-xs font-medium text-[#F8F5EE]/85">
+                Llave personal (si no venía en el enlace)
+              </label>
+              <input
+                id="recover-key-input"
+                type="text"
+                value={recoverKey}
+                onChange={(e) => setRecoverKey(e.target.value)}
+                placeholder="Pega la llave compartida por el organizador"
+                className="w-full rounded-xl border border-[#F8F5EE]/20 bg-[#060B18]/75 px-3.5 py-2.5 text-sm text-[#F8F5EE] placeholder-[#F8F5EE]/40 focus:border-[#E5B84B] focus:outline-none"
+              />
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#E5B84B] px-5 py-3 text-sm font-semibold text-[#091124] shadow-lg transition-all duration-150 hover:bg-[#F6D98A] active:scale-[0.98] disabled:opacity-60"
+          >
+            <LockKeyhole className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{submitting ? 'Recuperando…' : 'Volver a entrar a mi sala'}</span>
           </button>
         </form>
       )}
