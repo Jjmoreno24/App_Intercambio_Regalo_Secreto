@@ -310,6 +310,7 @@ class SupabaseAdapter implements PersistenceAdapter {
   private readonly ornamentFallbackPath = path.resolve(process.cwd(), '.data/ornaments_fallback.json');
   private readonly pinsFallbackPath = path.resolve(process.cwd(), '.data/pins_fallback.json');
   private warnedMissingOrnamentsTable = false;
+  lastOrnamentsTableMissing = false;
 
   private readFallbackPins(code: string): Record<string, string> {
     try {
@@ -648,39 +649,44 @@ class SupabaseAdapter implements PersistenceAdapter {
     const { error: delOrnErr } = await this.client.from('tree_ornaments').delete().eq('room_code', room.code);
     if (delOrnErr) {
       if (this.isMissingOrnamentsTable(delOrnErr)) {
+        this.lastOrnamentsTableMissing = true;
         this.writeFallbackOrnaments(room.code, room.ornaments || []);
       } else {
         throw mapSupabaseError(delOrnErr, 'No se pudieron actualizar los adornos del árbol.');
       }
-    } else if (room.ornaments && room.ornaments.length > 0) {
-      const { error: insOrnErr } = await this.client.from('tree_ornaments').insert(
-        room.ornaments.map((o) => ({
-          id: o.id,
-          room_code: room.code,
-          participant_id: o.participantId,
-          type: o.type,
-          color: o.color,
-          finish: o.finish,
-          ribbon_color: o.ribbonColor,
-          shape: o.shape,
-          slot_id: o.slotId,
-          position: o.position,
-          from_name: o.fromName,
-          note: o.note,
-          created_at: o.createdAt,
-          updated_at: o.updatedAt,
-        }))
-      );
-      if (insOrnErr) {
-        if (this.isMissingOrnamentsTable(insOrnErr)) {
-          this.writeFallbackOrnaments(room.code, room.ornaments || []);
-        } else if (insOrnErr.code === '23505' && (insOrnErr.message || '').includes('participant_id')) {
-          throw new AppError(
-            409,
-            'Tu base de datos Supabase aún tiene el límite anterior de 1 adorno por persona. Ejecuta el SQL actualizado de supabase_schema.sql para permitir hasta 6 adornos.'
-          );
-        } else {
-          throw mapSupabaseError(insOrnErr, 'No se pudieron guardar los adornos del árbol.');
+    } else {
+      this.lastOrnamentsTableMissing = false;
+      if (room.ornaments && room.ornaments.length > 0) {
+        const { error: insOrnErr } = await this.client.from('tree_ornaments').insert(
+          room.ornaments.map((o) => ({
+            id: o.id,
+            room_code: room.code,
+            participant_id: o.participantId,
+            type: o.type,
+            color: o.color,
+            finish: o.finish,
+            ribbon_color: o.ribbonColor,
+            shape: o.shape,
+            slot_id: o.slotId,
+            position: o.position,
+            from_name: o.fromName,
+            note: o.note,
+            created_at: o.createdAt,
+            updated_at: o.updatedAt,
+          }))
+        );
+        if (insOrnErr) {
+          if (this.isMissingOrnamentsTable(insOrnErr)) {
+            this.lastOrnamentsTableMissing = true;
+            this.writeFallbackOrnaments(room.code, room.ornaments || []);
+          } else if (insOrnErr.code === '23505' && (insOrnErr.message || '').includes('participant_id')) {
+            throw new AppError(
+              409,
+              'Tu base de datos Supabase aún tiene el límite anterior de 1 adorno por persona. Ejecuta el SQL actualizado de supabase_schema.sql para permitir hasta 6 adornos.'
+            );
+          } else {
+            throw mapSupabaseError(insOrnErr, 'No se pudieron guardar los adornos del árbol.');
+          }
         }
       }
     }
@@ -1041,7 +1047,7 @@ export class RoomStore {
     bearerToken: string | null | undefined,
     participantId: string
   ): Promise<{ participantId: string; participantName: string; token: string }> {
-    const newToken = generateToken();
+    const newToken = crypto.randomBytes(16).toString('hex');
     let targetName = '';
 
     await this.mutateRoom(code, (room) => {
@@ -1301,7 +1307,7 @@ export class RoomStore {
     code: string,
     bearerToken: string | null | undefined,
     payload: Record<string, unknown>
-  ): Promise<{ room: PublicRoom; ornament: TreeOrnament }> {
+  ): Promise<{ room: PublicRoom; ornament: TreeOrnament; persistenceWarning?: string }> {
     const validation = validateOrnamentInput(payload || {});
     if (!validation.valid || !validation.sanitized) {
       throw new AppError(400, validation.error || 'Revisa los datos de tu adorno.');
@@ -1386,6 +1392,12 @@ export class RoomStore {
     return {
       room: toPublicRoom(updated),
       ornament: savedOrnament,
+      ...(this.supabaseAdapter?.lastOrnamentsTableMissing
+        ? {
+            persistenceWarning:
+              'Adorno guardado temporalmente. Crea la tabla tree_ornaments en Supabase (supabase_schema.sql) para que no se pierdan al republicar.',
+          }
+        : {}),
     };
   }
 

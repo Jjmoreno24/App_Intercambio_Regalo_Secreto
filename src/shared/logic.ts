@@ -76,6 +76,32 @@ export function extractRecoveryFromInput(rawInput: string): { code: string | nul
   return { code, key };
 }
 
+export function isPrivatePreviewOrigin(currentOrigin: string): boolean {
+  try {
+    return new URL(currentOrigin).hostname.startsWith('ais-dev-');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Convierte orígenes privados de desarrollo de AI Studio (`ais-dev-...`) al origen compartible (`ais-pre-...`)
+ * manteniendo intactos dominios publicados propios (Cloud Run o personalizados).
+ */
+export function getShareableBaseOrigin(currentOrigin: string): string {
+  const trimmed = (currentOrigin || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.hostname.startsWith('ais-dev-')) {
+      parsed.hostname = `ais-pre-${parsed.hostname.slice('ais-dev-'.length)}`;
+    }
+    return parsed.origin;
+  } catch {
+    return trimmed;
+  }
+}
+
 function sanitizeCode(value: string): string | null {
   const cleaned = value.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
   if (cleaned.length < 4 || cleaned.length > 24) {

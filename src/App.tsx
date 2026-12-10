@@ -22,6 +22,7 @@ import {
   TREE_ORNAMENT_SLOTS,
   extractRoomCode,
   formatClosureDateLabel,
+  getShareableBaseOrigin,
 } from './shared/logic';
 import type {
   ExclusionPair,
@@ -448,7 +449,8 @@ export default function App() {
 
   const handleCopyPersonalAccessLink = async () => {
     if (!room || !token) return;
-    const personalUrl = `${window.location.origin}/?sala=${encodeURIComponent(room.code)}#llave=${encodeURIComponent(token)}`;
+    const base = getShareableBaseOrigin(window.location.origin);
+    const personalUrl = `${base}/?sala=${encodeURIComponent(room.code)}#llave=${encodeURIComponent(token)}`;
     try {
       await navigator.clipboard.writeText(personalUrl);
       pushToast('Enlace personal copiado: guárdalo para no perder tu acceso', 'spark');
@@ -531,7 +533,11 @@ export default function App() {
       setEditingOrnament(null);
       setShowSlotDropdown(false);
       christmasAudio.playGiftFlashChime();
-      pushToast('¡Tu adorno ya brilla en el árbol!', 'spark');
+      if (res.persistenceWarning) {
+        pushToast(res.persistenceWarning, 'error');
+      } else {
+        pushToast('¡Tu adorno ya brilla en el árbol!', 'spark');
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'No se pudo colgar el adorno.', 'error');
     } finally {

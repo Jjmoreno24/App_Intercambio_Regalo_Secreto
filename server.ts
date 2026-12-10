@@ -311,6 +311,11 @@ async function bootstrap() {
     res.status(500).json({ error: 'Ocurrió un error inesperado en el servidor.' });
   });
 
+  // Rutas /api no encontradas responden JSON 404 en lugar de HTML del SPA
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Ruta de API no encontrada.' });
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

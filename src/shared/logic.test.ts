@@ -9,7 +9,9 @@ import {
   extractRoomCode,
   formatClosureDateLabel,
   getRoomClosureTimestamp,
+  getShareableBaseOrigin,
   hasRoomClosureDateArrived,
+  isPrivatePreviewOrigin,
   normalizeParticipantName,
   sanitizeOrnamentText,
   suggestNameAlternatives,
@@ -175,4 +177,15 @@ test('hasRoomClosureDateArrived closes on the day after eventDate without premat
   // Día siguiente (08:00Z del 25 de diciembre)
   assert.equal(hasRoomClosureDateArrived('2026-12-24', new Date('2026-12-25T08:00:00Z')), true);
   assert.match(formatClosureDateLabel('2026-12-24'), /25.*diciembre.*2026/i);
+
+  assert.equal(isPrivatePreviewOrigin('https://ais-dev-abc123.us-east1.run.app'), true);
+  assert.equal(isPrivatePreviewOrigin('https://regalo-secreto.run.app'), false);
+  assert.equal(
+    getShareableBaseOrigin('https://ais-dev-abc123.us-east1.run.app/'),
+    'https://ais-pre-abc123.us-east1.run.app'
+  );
+  assert.equal(
+    getShareableBaseOrigin('https://regalo-secreto-xyz.run.app/'),
+    'https://regalo-secreto-xyz.run.app'
+  );
 });

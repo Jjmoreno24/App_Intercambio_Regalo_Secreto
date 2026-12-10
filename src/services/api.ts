@@ -262,7 +262,7 @@ export interface SaveOrnamentPayload {
 }
 
 export function saveOrnament(code: string, token: string, payload: SaveOrnamentPayload) {
-  return apiFetch<{ room: PublicRoom; ornament: TreeOrnament }>(
+  return apiFetch<{ room: PublicRoom; ornament: TreeOrnament; persistenceWarning?: string }>(
     `/api/rooms/${encodeURIComponent(code)}/ornaments`,
     {
       method: 'PUT',

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { AlertTriangle, Check, Copy, KeyRound, Lock, QrCode, Share2, ShieldAlert, Shuffle, Trash2, UserMinus, X } from 'lucide-react';
-import { formatClosureDateLabel } from '../shared/logic';
+import { formatClosureDateLabel, getShareableBaseOrigin, isPrivatePreviewOrigin } from '../shared/logic';
 import type { ExclusionPair, PublicRoom } from '../shared/types';
 import { WiltedSnowflakeError } from './FestiveStatusArt';
 
@@ -39,11 +39,18 @@ export default function AdminControlsPanel({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [busyDelete, setBusyDelete] = useState(false);
   const [issuingForId, setIssuingForId] = useState<string | null>(null);
-  const [recoveryPreview, setRecoveryPreview] = useState<{ name: string; url: string; copied: boolean } | null>(null);
+  const [recoveryPreview, setRecoveryPreview] = useState<{
+    name: string;
+    url: string;
+    token: string;
+    copied: boolean;
+  } | null>(null);
 
   const participating = room.participants.filter((p) => p.isParticipating);
-  const inviteUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/?sala=${encodeURIComponent(room.code)}` : '';
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const shareableOrigin = getShareableBaseOrigin(currentOrigin);
+  const usingPrivatePreview = isPrivatePreviewOrigin(currentOrigin);
+  const inviteUrl = shareableOrigin ? `${shareableOrigin}/?sala=${encodeURIComponent(room.code)}` : '';
 
   const whatsappText = encodeURIComponent(
     `¡Te invito a nuestro intercambio "${room.name}" en Regalo Secreto! 🎄🎁\n` +
@@ -122,7 +129,8 @@ export default function AdminControlsPanel({
     setIssuingForId(participantId);
     try {
       const res = await onIssueRecoveryLink(participantId);
-      const url = `${window.location.origin}/?sala=${encodeURIComponent(room.code)}#llave=${encodeURIComponent(res.token)}`;
+      const base = getShareableBaseOrigin(window.location.origin);
+      const url = `${base}/?sala=${encodeURIComponent(room.code)}#llave=${encodeURIComponent(res.token)}`;
       let copiedOk = false;
       try {
         await navigator.clipboard.writeText(url);
@@ -130,7 +138,7 @@ export default function AdminControlsPanel({
       } catch {
         copiedOk = false;
       }
-      setRecoveryPreview({ name: res.participantName, url, copied: copiedOk });
+      setRecoveryPreview({ name: res.participantName, url, token: res.token, copied: copiedOk });
     } catch (err) {
       setAdminErr(err instanceof Error ? err.message : 'No se pudo generar el enlace de acceso.');
     } finally {
@@ -268,6 +276,12 @@ export default function AdminControlsPanel({
             </p>
           </div>
 
+          {usingPrivatePreview && (
+            <p className="rounded-lg border border-[#E5B84B]/25 bg-[#E5B84B]/10 px-2.5 py-1.5 text-[11px] leading-snug text-[#F6D98A]/90">
+              Estás en la vista previa de desarrollo; los enlaces usan automáticamente la URL compartida. Si desplegaste en Cloud Run con otro dominio, abre ese dominio para copiar enlaces propios.
+            </p>
+          )}
+
           {recoveryPreview && (
             <div className="rounded-xl border border-[#E5B84B]/45 bg-[#091124]/90 p-2.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
@@ -291,6 +305,10 @@ export default function AdminControlsPanel({
                 aria-label={`Enlace personal de ${recoveryPreview.name}`}
                 className="w-full rounded-lg border border-[#F8F5EE]/15 bg-[#060B18] px-2.5 py-1.5 font-mono-code text-[11px] text-[#F8F5EE]/90"
               />
+              <p className="font-mono-code text-[10px] text-[#F8F5EE]/70 break-all">
+                Alternativa manual → Sala: <span className="text-[#F6D98A]">{room.code}</span> · Llave:{' '}
+                <span className="text-[#F6D98A]">{recoveryPreview.token}</span>
+              </p>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-[#F8F5EE]/65">
                   {recoveryPreview.copied ? 'Copiado al portapapeles. Compártelo solo con esa persona.' : 'Copia y envíaselo solo a esa persona.'}
