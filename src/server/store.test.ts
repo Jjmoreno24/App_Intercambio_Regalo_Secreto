@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RoomStore } from './store.ts';
+import { RoomStore, hashRoomPin, verifyRoomPin } from './store.ts';
+import { SlidingWindowRateLimiter } from './rateLimit.ts';
 import { MAX_ORNAMENTS_PER_PARTICIPANT, TREE_ORNAMENT_SLOTS } from '../shared/logic.ts';
 
 test('RoomStore allows up to 6 distinct ornaments per participant without overwriting', async () => {
@@ -211,4 +213,84 @@ test('RoomStore supports session recovery via PIN, recovery key, and admin-issue
     if (prevKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('PIN hashing uses salted scrypt and transparently upgrades legacy SHA-256 PIN hashes', async () => {
+  const hashA = hashRoomPin('NOEL-4K8P', '2026');
+  const hashB = hashRoomPin('NOEL-4K8P', '2026');
+  assert.ok(hashA.startsWith('scrypt:'));
+  assert.notEqual(hashA, hashB); // Sal única por cada cálculo
+  assert.deepEqual(verifyRoomPin('NOEL-4K8P', '2026', hashA), { valid: true, needsUpgrade: false });
+  assert.deepEqual(verifyRoomPin('NOEL-4K8P', '0000', hashA), { valid: false, needsUpgrade: false });
+
+  // Hash heredado SHA-256 sigue funcionando y solicita actualización automática
+  const legacyHash = crypto.createHash('sha256').update('ESTRELLA-4Q9F:NALA2424').digest('hex');
+  assert.deepEqual(verifyRoomPin('ESTRELLA-4Q9F', 'NALA2424', legacyHash), {
+    valid: true,
+    needsUpgrade: true,
+  });
+
+  // Validar actualización transparente al recuperar sesión desde RoomStore
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'regalo-scrypt-upgrade-'));
+  const prevCwd = process.cwd();
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.chdir(tmpDir);
+
+  try {
+    const store = new RoomStore();
+    const created = await store.createRoom({
+      name: 'Migración PIN',
+      eventDate: '2026-12-24',
+      adminName: 'Ana',
+      adminParticipates: true,
+      pin: '1234',
+    });
+
+    const diskPath = path.join(tmpDir, '.data', 'rooms.json');
+    const roomsOnDisk = JSON.parse(fs.readFileSync(diskPath, 'utf-8')) as Record<
+      string,
+      { participants: Array<{ pinHash?: string | null }> }
+    >;
+    roomsOnDisk[created.room.code].participants[0].pinHash = crypto
+      .createHash('sha256')
+      .update(`${created.room.code}:1234`)
+      .digest('hex');
+    fs.writeFileSync(diskPath, JSON.stringify(roomsOnDisk, null, 2), 'utf-8');
+
+    const freshStore = new RoomStore();
+    const rec = await freshStore.recoverSession(created.room.code, { name: 'Ana', pin: '1234' });
+    assert.equal(rec.participantId, created.participantId);
+
+    const upgradedDisk = JSON.parse(fs.readFileSync(diskPath, 'utf-8')) as Record<
+      string,
+      { participants: Array<{ pinHash?: string | null }> }
+    >;
+    assert.ok(upgradedDisk[created.room.code].participants[0].pinHash?.startsWith('scrypt:'));
+  } finally {
+    process.chdir(prevCwd);
+    if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
+    if (prevKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SlidingWindowRateLimiter blocks excessive attempts and resets after success or window expiry', () => {
+  const limiter = new SlidingWindowRateLimiter(3, 60_000);
+  const key = '1.2.3.4:NOEL-1234';
+  assert.equal(limiter.record(key, 1_000).allowed, true);
+  assert.equal(limiter.record(key, 2_000).allowed, true);
+  assert.equal(limiter.record(key, 3_000).allowed, true);
+  const blocked = limiter.record(key, 4_000);
+  assert.equal(blocked.allowed, false);
+  assert.ok(blocked.retryAfterSeconds >= 57);
+
+  // Al expirar la ventana permite nuevamente
+  assert.equal(limiter.record(key, 65_000).allowed, true);
+
+  // Reinicio manual tras recuperación exitosa
+  limiter.reset(key);
+  assert.equal(limiter.check(key, 65_500).remaining, 3);
 });

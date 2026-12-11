@@ -9,11 +9,14 @@ import {
   extractRoomCode,
   formatClosureDateLabel,
   getRoomClosureTimestamp,
+  getSafeExternalLinkInfo,
+  getSafeImageSrc,
   getShareableBaseOrigin,
   hasRoomClosureDateArrived,
   isPrivatePreviewOrigin,
   normalizeParticipantName,
   sanitizeOrnamentText,
+  sanitizePlainText,
   suggestNameAlternatives,
   validateHttpUrl,
   validateImageRef,
@@ -67,10 +70,35 @@ test('validateHttpUrl preserves exact URL including path, query, and hash', () =
   assert.equal(empty.normalized, '');
 });
 
-test('validateImageRef blocks SVG data URLs and accepts PNG/JPEG data URLs and HTTPS URLs', () => {
+test('validateHttpUrl blocks deceptive credentials, private/local networks, bad ports, and bidi characters', () => {
+  assert.equal(validateHttpUrl('https://amazon.com@atacante.ejemplo/regalo').valid, false);
+  assert.equal(validateHttpUrl('http://localhost:3000/admin').valid, false);
+  assert.equal(validateHttpUrl('http://127.0.0.1/panel').valid, false);
+  assert.equal(validateHttpUrl('http://169.254.169.254/latest/meta-data/').valid, false);
+  assert.equal(validateHttpUrl('http://192.168.1.1/').valid, false);
+  assert.equal(validateHttpUrl('http://[::1]/secreto').valid, false);
+  assert.equal(validateHttpUrl('http://intranet.local/recurso').valid, false);
+  assert.equal(validateHttpUrl('https://tienda.ejemplo.com:8443/producto').valid, false);
+  assert.equal(validateHttpUrl('https://tienda.ejemplo.com/\u202Egpj.exe').valid, false);
+  assert.equal(validateHttpUrl(`https://tienda.ejemplo.com/${'a'.repeat(1020)}`).valid, false);
+
+  const info = getSafeExternalLinkInfo('https://Tienda.Ejemplo.com/item?id=5#top');
+  assert.ok(info);
+  assert.equal(info.hostname, 'tienda.ejemplo.com');
+  assert.equal(info.isHttpOnly, false);
+  assert.equal(info.hasPunycode, false);
+
+  assert.equal(getSafeExternalLinkInfo('javascript:alert(1)'), null);
+  assert.equal(getSafeExternalLinkInfo('https://amazon.com@evil.com'), null);
+});
+
+test('validateImageRef and getSafeImageSrc block SVG/private URLs and allow safe images', () => {
   assert.equal(validateImageRef('https://cdn.ejemplo.com/regalo.jpg?w=600').valid, true);
   assert.equal(validateImageRef('data:image/png;base64,iVBORw0KGgo=').valid, true);
   assert.equal(validateImageRef('data:image/svg+xml;base64,PHN2Zz4=').valid, false);
+  assert.equal(getSafeImageSrc('data:image/svg+xml;base64,PHN2Zz4='), null);
+  assert.equal(getSafeImageSrc('http://169.254.169.254/img.png'), null);
+  assert.equal(sanitizePlainText('Bufanda\u202E\u0007 roja', 40), 'Bufanda roja');
 });
 
 test('validateWishLetter enforces rules for list and surprise modes', () => {

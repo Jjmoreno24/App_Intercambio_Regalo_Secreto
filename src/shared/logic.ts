@@ -165,14 +165,113 @@ export function deriveParticipantColor(name: string): string {
   return PARTICIPANT_PALETTE[index];
 }
 
+const CONTROL_AND_BIDI_RE = /[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/;
+const CONTROL_AND_BIDI_GLOBAL_RE = /[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g;
+const MAX_EXTERNAL_URL_CHARS = 1000;
+
 /**
- * Valida que un enlace sea únicamente http:// o https:// y conserva la URL exacta
- * (ruta, parámetros de consulta y fragmentos incluidos).
+ * Limpia caracteres de control y direccionalidad (bidi) conservando texto normal y acentos.
+ */
+export function sanitizePlainText(raw: string, maxLength: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(CONTROL_AND_BIDI_GLOBAL_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength);
+}
+
+function isDisallowedIpv4(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 169 && b === 254) return true; // Link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (octets[2] === 0 || octets[2] === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function isDisallowedHostname(rawHostname: string): boolean {
+  const host = rawHostname.toLowerCase().replace(/\.+$/, '');
+  if (!host || host.length < 3) return true;
+
+  // Bloquear literales IPv6 privados/locales o mapeados a IPv4
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const inner = host.slice(1, -1).toLowerCase();
+    if (
+      inner === '::' ||
+      inner === '::1' ||
+      inner.startsWith('fe80:') ||
+      inner.startsWith('fc') ||
+      inner.startsWith('fd') ||
+      inner.startsWith('ff') ||
+      inner.includes('::ffff:')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localdomain') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home') ||
+    host.endsWith('.corp') ||
+    host.endsWith('.arpa')
+  ) {
+    return true;
+  }
+
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return isDisallowedIpv4(host);
+  }
+
+  const labels = host.split('.').filter(Boolean);
+  if (labels.length < 2) return true;
+  const tld = labels[labels.length - 1];
+  if (!/^(?:[a-z]{2,24}|xn--[a-z0-9]{2,59})$/i.test(tld)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Valida que un enlace sea únicamente http:// o https:// hacia un dominio público seguro,
+ * bloqueando credenciales incrustadas (usuario@dominio), redes locales/privadas, puertos no estándar
+ * y caracteres de control, conservando ruta, parámetros de consulta y fragmentos exactos.
  */
 export function validateHttpUrl(input: string): { valid: boolean; normalized: string; error?: string } {
-  const trimmed = input.trim();
+  const trimmed = (input || '').trim();
   if (!trimmed) {
     return { valid: true, normalized: '' };
+  }
+
+  if (CONTROL_AND_BIDI_RE.test(trimmed)) {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error: 'El enlace contiene caracteres ocultos o de control no permitidos.',
+    };
+  }
+
+  if (trimmed.length > MAX_EXTERNAL_URL_CHARS) {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error: `El enlace es demasiado largo (máximo ${MAX_EXTERNAL_URL_CHARS} caracteres).`,
+    };
   }
 
   let parsed: URL;
@@ -182,7 +281,7 @@ export function validateHttpUrl(input: string): { valid: boolean; normalized: st
     return {
       valid: false,
       normalized: trimmed,
-      error: 'Ingresa una URL completa válida que comience con http:// o https://.',
+      error: 'Ingresa una URL completa válida que comience con https:// o http://.',
     };
   }
 
@@ -190,20 +289,63 @@ export function validateHttpUrl(input: string): { valid: boolean; normalized: st
     return {
       valid: false,
       normalized: trimmed,
-      error: 'Solo se permiten enlaces con protocolo http:// o https://.',
+      error: 'Solo se permiten enlaces con protocolo https:// o http://.',
     };
   }
 
-  if (!parsed.hostname || parsed.hostname.length < 2) {
+  if (parsed.username || parsed.password) {
     return {
       valid: false,
       normalized: trimmed,
-      error: 'El enlace debe incluir un dominio válido.',
+      error: 'Por seguridad no se permiten enlaces con usuario o contraseña incrustados (usuario@sitio).',
+    };
+  }
+
+  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error: 'Solo se permiten enlaces web en puertos estándar.',
+    };
+  }
+
+  if (isDisallowedHostname(parsed.hostname)) {
+    return {
+      valid: false,
+      normalized: trimmed,
+      error: 'El enlace debe apuntar a un dominio público válido (no se permiten direcciones locales ni privadas).',
     };
   }
 
   // Conservamos el enlace exacto ingresado (sin recortar rutas, query ni #fragmento)
   return { valid: true, normalized: trimmed };
+}
+
+export interface SafeExternalLinkInfo {
+  href: string;
+  hostname: string;
+  isHttpOnly: boolean;
+  hasPunycode: boolean;
+}
+
+/**
+ * Verificación en tiempo de renderizado para mostrar enlaces externos de forma segura.
+ */
+export function getSafeExternalLinkInfo(rawUrl: string): SafeExternalLinkInfo | null {
+  const check = validateHttpUrl(rawUrl);
+  if (!check.valid || !check.normalized) return null;
+  try {
+    const parsed = new URL(check.normalized);
+    const hostname = parsed.hostname.toLowerCase();
+    return {
+      href: check.normalized,
+      hostname,
+      isHttpOnly: parsed.protocol === 'http:',
+      hasPunycode: hostname.split('.').some((label) => label.startsWith('xn--')),
+    };
+  } catch {
+    return null;
+  }
 }
 
 const DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
@@ -213,12 +355,12 @@ const MAX_DATA_IMAGE_CHARS = 650_000;
  * Valida una imagen de referencia: URL http(s) o Data URL segura de mapa de bits.
  */
 export function validateImageRef(input: string): { valid: boolean; normalized: string; error?: string } {
-  const trimmed = input.trim();
+  const trimmed = (input || '').trim();
   if (!trimmed) {
     return { valid: true, normalized: '' };
   }
 
-  if (trimmed.startsWith('data:')) {
+  if (trimmed.toLowerCase().startsWith('data:')) {
     if (!DATA_IMAGE_RE.test(trimmed)) {
       return {
         valid: false,
@@ -239,6 +381,14 @@ export function validateImageRef(input: string): { valid: boolean; normalized: s
   return validateHttpUrl(trimmed);
 }
 
+/**
+ * Verificación en tiempo de renderizado para src de imágenes de deseos.
+ */
+export function getSafeImageSrc(rawSrc: string): string | null {
+  const check = validateImageRef(rawSrc);
+  return check.valid && check.normalized ? check.normalized : null;
+}
+
 export interface LetterValidationResult {
   valid: boolean;
   sanitized?: WishLetter;
@@ -256,7 +406,7 @@ export function validateWishLetter(
   const errors: Record<string, string> = {};
 
   if (wishMode === 'surprise') {
-    const cleanNote = (surpriseNote || '').trim().slice(0, 400);
+    const cleanNote = sanitizePlainText(surpriseNote || '', 400);
     return {
       valid: true,
       sanitized: {
@@ -275,7 +425,7 @@ export function validateWishLetter(
 
   const sanitizedWishes: WishItem[] = [];
   wishes.forEach((item, index) => {
-    const title = (item.title || '').trim();
+    const title = sanitizePlainText(item.title || '', 200);
     if (!title) {
       errors[`wish_${index}_title`] = 'Escribe el nombre o descripción del regalo.';
     } else if (title.length > 140) {
@@ -292,7 +442,7 @@ export function validateWishLetter(
       errors[`wish_${index}_imageUrl`] = imageCheck.error || 'Imagen inválida.';
     }
 
-    const note = (item.note || '').trim().slice(0, 220);
+    const note = sanitizePlainText(item.note || '', 220);
 
     sanitizedWishes.push({
       id: item.id || `wish-${index + 1}`,
@@ -479,7 +629,7 @@ export const TREE_ORNAMENT_SLOTS: readonly OrnamentSlot[] = buildOrnamentSlots()
 export function sanitizeOrnamentText(raw: string, maxLength: number): string {
   if (typeof raw !== 'string') return '';
   return raw
-    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(CONTROL_AND_BIDI_GLOBAL_RE, ' ')
     .replace(/[<>]/g, '')
     .replace(/\s+/g, ' ')
     .trim()

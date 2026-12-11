@@ -1,6 +1,6 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import { ImagePlus, Link2, ListPlus, Plus, Send, Trash2, X } from 'lucide-react';
-import { validateWishLetter } from '../shared/logic';
+import { getSafeImageSrc, validateWishLetter } from '../shared/logic';
 import type { WishItem, WishLetter, WishMode } from '../shared/types';
 import { christmasAudio } from '../audio/christmasAudio';
 import { SurpriseRibbonIcon, WiltedSnowflakeError } from './FestiveStatusArt';
@@ -218,6 +218,7 @@ export default function WishLetterModal({ initialLetter, isSaving, onSave, onClo
                 const linkErr = fieldErrors[`wish_${idx}_link`];
                 const imgErr = fieldErrors[`wish_${idx}_imageUrl`];
                 const previewFailed = brokenPreviews[wish.id];
+                const safePreviewSrc = wish.imageUrl ? getSafeImageSrc(wish.imageUrl) : null;
 
                 return (
                   <div
@@ -281,7 +282,13 @@ export default function WishLetterModal({ initialLetter, isSaving, onSave, onClo
                           }`}
                         />
                       </div>
-                      {linkErr && <p className="mt-1 text-xs text-[#F6D98A]">{linkErr}</p>}
+                      {linkErr ? (
+                        <p className="mt-1 text-xs text-[#F6D98A]">{linkErr}</p>
+                      ) : (
+                        <p className="mt-1 text-[11px] text-[#F8F5EE]/50">
+                          Solo se aceptan enlaces web públicos (https:// o http://).
+                        </p>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
@@ -316,11 +323,11 @@ export default function WishLetterModal({ initialLetter, isSaving, onSave, onClo
                         {imgErr && <p className="mt-1 text-xs text-[#F6D98A]">{imgErr}</p>}
                       </div>
 
-                      {wish.imageUrl && !previewFailed && (
+                      {safePreviewSrc && !previewFailed && (
                         <div className="flex items-center gap-2.5">
                           <div className="h-14 w-14 overflow-hidden rounded-full border-2 border-[#E5B84B] bg-[#091124] shadow-[0_0_16px_rgba(229,184,75,0.35)]">
                             <img
-                              src={wish.imageUrl}
+                              src={safePreviewSrc}
                               alt={`Vista previa de ${wish.title || `idea ${idx + 1}`}`}
                               referrerPolicy="no-referrer"
                               onError={() => setBrokenPreviews((prev) => ({ ...prev, [wish.id]: true }))}

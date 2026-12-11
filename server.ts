@@ -3,6 +3,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
+import { SlidingWindowRateLimiter } from './src/server/rateLimit.ts';
 import { AppError, RoomStore } from './src/server/store.ts';
 import type { WsEvent } from './src/shared/types.ts';
 
@@ -14,18 +15,58 @@ async function bootstrap() {
   const server = http.createServer(app);
   const store = new RoomStore();
 
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
-  // Cabeceras básicas de seguridad
+  // Cabeceras de seguridad compatibles con iframe de vista previa y Three.js
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    if (IS_PROD) {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; base-uri 'self'; object-src 'none'; form-action 'self'"
+      );
+    } else {
+      res.setHeader(
+        'Content-Security-Policy',
+        "base-uri 'self'; object-src 'none'; form-action 'self'"
+      );
+    }
     next();
   });
 
-  // Servidor WebSocket en /ws
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  // Limitadores de tasa para evitar fuerza bruta sobre PIN/llaves y creación masiva
+  const recoverFailureLimiter = new SlidingWindowRateLimiter(8, 10 * 60 * 1000);
+  const recoverGlobalLimiter = new SlidingWindowRateLimiter(30, 10 * 60 * 1000);
+  const createRoomLimiter = new SlidingWindowRateLimiter(15, 15 * 60 * 1000);
+  const joinRoomLimiter = new SlidingWindowRateLimiter(25, 10 * 60 * 1000);
+  const roomLookupLimiter = new SlidingWindowRateLimiter(90, 60 * 1000);
+
+  function getClientIp(req: Request): string {
+    return req.ip || req.socket.remoteAddress || 'unknown';
+  }
+
+  function rejectIfLimited(
+    res: Response,
+    decision: { allowed: boolean; retryAfterSeconds: number },
+    message: string
+  ): boolean {
+    if (decision.allowed) return false;
+    res.setHeader('Retry-After', String(decision.retryAfterSeconds));
+    res.status(429).json({
+      error: message,
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: decision.retryAfterSeconds,
+    });
+    return true;
+  }
+
+  // Servidor WebSocket en /ws (payload acotado)
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 4096 });
   const subscriptions = new Map<string, Set<WebSocket>>();
   const socketRoom = new WeakMap<WebSocket, string>();
 
@@ -47,6 +88,9 @@ async function bootstrap() {
         const msg = JSON.parse(String(raw)) as { type?: string; roomCode?: string };
         if (msg.type === 'subscribe' && typeof msg.roomCode === 'string') {
           const code = msg.roomCode.trim().toUpperCase();
+          if (!/^[A-Z0-9-]{4,24}$/.test(code)) {
+            return;
+          }
           const prev = socketRoom.get(ws);
           if (prev && prev !== code) {
             subscriptions.get(prev)?.delete(ws);
@@ -116,6 +160,16 @@ async function bootstrap() {
 
   app.post('/api/rooms', async (req, res, next) => {
     try {
+      const decision = createRoomLimiter.record(getClientIp(req));
+      if (
+        rejectIfLimited(
+          res,
+          decision,
+          'Demasiadas salas creadas en poco tiempo. Espera unos minutos antes de crear otra.'
+        )
+      ) {
+        return;
+      }
       const result = await store.createRoom(req.body || {});
       res.status(201).json(result);
     } catch (err) {
@@ -125,6 +179,16 @@ async function bootstrap() {
 
   app.get('/api/rooms/:code', async (req, res, next) => {
     try {
+      const decision = roomLookupLimiter.record(getClientIp(req));
+      if (
+        rejectIfLimited(
+          res,
+          decision,
+          'Demasiadas consultas seguidas. Intenta nuevamente en unos segundos.'
+        )
+      ) {
+        return;
+      }
       const room = await store.getPublicRoom(req.params.code);
       res.json({ room });
     } catch (err) {
@@ -134,6 +198,16 @@ async function bootstrap() {
 
   app.post('/api/rooms/:code/join', async (req, res, next) => {
     try {
+      const decision = joinRoomLimiter.record(getClientIp(req));
+      if (
+        rejectIfLimited(
+          res,
+          decision,
+          'Demasiados intentos para entrar en poco tiempo. Espera unos minutos e intenta de nuevo.'
+        )
+      ) {
+        return;
+      }
       const result = await store.joinRoom(req.params.code, req.body?.name, req.body?.pin);
       broadcastToRoom(result.room.code, {
         type: 'participant:joined',
@@ -151,10 +225,39 @@ async function bootstrap() {
   });
 
   app.post('/api/rooms/:code/recover', async (req, res, next) => {
+    const ip = getClientIp(req);
+    const roomKey = `${ip}:${String(req.params.code || '').trim().toUpperCase()}`;
+
+    const globalDecision = recoverGlobalLimiter.record(ip);
+    if (
+      rejectIfLimited(
+        res,
+        globalDecision,
+        'Demasiados intentos de recuperación seguidos. Espera unos minutos antes de volver a intentarlo.'
+      )
+    ) {
+      return;
+    }
+
+    const roomDecision = recoverFailureLimiter.check(roomKey);
+    if (
+      rejectIfLimited(
+        res,
+        roomDecision,
+        'Demasiados intentos fallidos en esta sala. Espera unos minutos o pide un enlace personal al administrador.'
+      )
+    ) {
+      return;
+    }
+
     try {
       const result = await store.recoverSession(req.params.code, req.body || {});
+      recoverFailureLimiter.reset(roomKey);
       res.json(result);
     } catch (err) {
+      if (err instanceof AppError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+        recoverFailureLimiter.record(roomKey);
+      }
       next(err);
     }
   });

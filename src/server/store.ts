@@ -6,8 +6,10 @@ import {
   MAX_ORNAMENTS_PER_PARTICIPANT,
   computeSecretSantaDraw,
   deriveParticipantColor,
+  getRoomClosureTimestamp,
   hasRoomClosureDateArrived,
   normalizeParticipantName,
+  sanitizePlainText,
   suggestNameAlternatives,
   validateOrnamentInput,
   validateWishLetter,
@@ -79,8 +81,44 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+const PIN_SCRYPT_PREFIX = 'scrypt:';
+
 export function hashRoomPin(roomCode: string, pin: string): string {
-  return crypto.createHash('sha256').update(`${roomCode.toUpperCase()}:${pin.trim()}`).digest('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(`${roomCode.toUpperCase()}:${pin.trim()}`, salt, 32, {
+    N: 16384,
+    r: 8,
+    p: 1,
+  });
+  return `${PIN_SCRYPT_PREFIX}${salt}:${derived.toString('hex')}`;
+}
+
+export function verifyRoomPin(
+  roomCode: string,
+  pin: string,
+  storedHash: string
+): { valid: boolean; needsUpgrade: boolean } {
+  const cleanStored = (storedHash || '').trim();
+  if (!cleanStored) return { valid: false, needsUpgrade: false };
+  const input = `${roomCode.toUpperCase()}:${pin.trim()}`;
+
+  if (cleanStored.startsWith(PIN_SCRYPT_PREFIX)) {
+    const parts = cleanStored.slice(PIN_SCRYPT_PREFIX.length).split(':');
+    if (parts.length !== 2) return { valid: false, needsUpgrade: false };
+    const [salt, expectedHex] = parts;
+    if (!salt || !expectedHex) return { valid: false, needsUpgrade: false };
+    try {
+      const derivedHex = crypto.scryptSync(input, salt, 32, { N: 16384, r: 8, p: 1 }).toString('hex');
+      return { valid: constantTimeMatch(expectedHex, derivedHex), needsUpgrade: false };
+    } catch {
+      return { valid: false, needsUpgrade: false };
+    }
+  }
+
+  // Compatibilidad con hashes SHA-256 existentes y actualización automática a scrypt al recuperar
+  const legacyHash = crypto.createHash('sha256').update(input).digest('hex');
+  const ok = constantTimeMatch(cleanStored, legacyHash);
+  return { valid: ok, needsUpgrade: ok };
 }
 
 export function generateToken(): string {
@@ -171,11 +209,11 @@ class LocalJsonAdapter implements PersistenceAdapter {
     try {
       const dir = path.dirname(this.filePath);
       if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       }
       const obj = Object.fromEntries(this.rooms.entries());
       const tmp = `${this.filePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf-8');
+      fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { encoding: 'utf-8', mode: 0o600 });
       fs.renameSync(tmp, this.filePath);
     } catch {
       // En caso de error de disco, mantenemos estado en memoria
@@ -325,7 +363,7 @@ class SupabaseAdapter implements PersistenceAdapter {
   private writeFallbackPins(code: string, participants: StoredParticipant[]) {
     try {
       const dir = path.dirname(this.pinsFallbackPath);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const current = fs.existsSync(this.pinsFallbackPath)
         ? (JSON.parse(fs.readFileSync(this.pinsFallbackPath, 'utf-8')) as Record<string, Record<string, string>>)
         : {};
@@ -338,7 +376,7 @@ class SupabaseAdapter implements PersistenceAdapter {
       } else {
         delete current[code];
       }
-      fs.writeFileSync(this.pinsFallbackPath, JSON.stringify(current, null, 2), 'utf-8');
+      fs.writeFileSync(this.pinsFallbackPath, JSON.stringify(current, null, 2), { encoding: 'utf-8', mode: 0o600 });
     } catch {
       // Ignorar fallo de disco en respaldo de PIN
     }
@@ -364,12 +402,12 @@ class SupabaseAdapter implements PersistenceAdapter {
   private writeFallbackOrnaments(code: string, ornaments: TreeOrnament[]) {
     try {
       const dir = path.dirname(this.ornamentFallbackPath);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const current = fs.existsSync(this.ornamentFallbackPath)
         ? (JSON.parse(fs.readFileSync(this.ornamentFallbackPath, 'utf-8')) as Record<string, TreeOrnament[]>)
         : {};
       current[code] = ornaments;
-      fs.writeFileSync(this.ornamentFallbackPath, JSON.stringify(current, null, 2), 'utf-8');
+      fs.writeFileSync(this.ornamentFallbackPath, JSON.stringify(current, null, 2), { encoding: 'utf-8', mode: 0o600 });
     } catch {
       // Ignorar fallo de disco en respaldo de adornos
     }
@@ -846,18 +884,18 @@ export class RoomStore {
     adminParticipates: boolean;
     pin?: string;
   }): Promise<{ room: PublicRoom; token: string; participantId: string }> {
-    const name = (input.name || '').trim();
+    const name = sanitizePlainText(input.name || '', 80);
     const eventDate = (input.eventDate || '').trim();
-    const budget = (input.budget || '').trim().slice(0, 60);
-    const adminName = (input.adminName || '').trim().replace(/\s+/g, ' ');
+    const budget = sanitizePlainText(input.budget || '', 60);
+    const adminName = sanitizePlainText(input.adminName || '', 40);
     const adminParticipates = Boolean(input.adminParticipates);
     const cleanPin = this.sanitizeOptionalPin(input.pin);
 
     if (name.length < 2 || name.length > 80) {
       throw new AppError(400, 'Escribe un nombre de evento entre 2 y 80 caracteres.');
     }
-    if (!eventDate) {
-      throw new AppError(400, 'Selecciona la fecha del intercambio.');
+    if (!eventDate || getRoomClosureTimestamp(eventDate) === null) {
+      throw new AppError(400, 'Selecciona una fecha válida para el intercambio.');
     }
     if (adminName.length < 2 || adminName.length > 40) {
       throw new AppError(400, 'Escribe tu nombre (entre 2 y 40 caracteres).');
@@ -920,7 +958,7 @@ export class RoomStore {
     participantName: string,
     pin?: string
   ): Promise<{ room: PublicRoom; participant: PublicParticipant; token: string }> {
-    const cleanName = (participantName || '').trim().replace(/\s+/g, ' ');
+    const cleanName = sanitizePlainText(participantName || '', 40);
     if (cleanName.length < 2 || cleanName.length > 40) {
       throw new AppError(400, 'Escribe tu nombre (entre 2 y 40 caracteres).');
     }
@@ -1025,9 +1063,12 @@ export class RoomStore {
           `El participante "${target.name}" no configuró PIN al entrar. Pídele al administrador que genere tu enlace de acceso personal.`
         );
       }
-      const expectedPinHash = hashRoomPin(room.code, cleanPin);
-      if (!constantTimeMatch(target.pinHash, expectedPinHash)) {
+      const pinCheck = verifyRoomPin(room.code, cleanPin, target.pinHash);
+      if (!pinCheck.valid) {
         throw new AppError(401, 'El PIN de recuperación no es correcto.');
+      }
+      if (pinCheck.needsUpgrade) {
+        target.pinHash = hashRoomPin(room.code, cleanPin);
       }
       target.tokenHash = hashToken(freshToken);
       recoveredParticipantId = target.id;
